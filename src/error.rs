@@ -93,6 +93,41 @@ pub enum SubtitleError {
 
     #[error("cue index {cue_index} is out of bounds for subtitle document")]
     InvalidCueIndex { cue_index: CueIndex },
+
+    #[error("output parent directory does not exist: '{}'", .0.display())]
+    MissingParentDirectory(PathBuf),
+}
+
+/// Errors encountered when atomically writing a file to disk.
+#[derive(Debug, Error)]
+pub enum AtomicWriteError {
+    #[error("parent directory does not exist: '{}'", .0.display())]
+    MissingParentDirectory(PathBuf),
+
+    #[error("failed to write file '{}': {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+impl From<AtomicWriteError> for SubtitleError {
+    fn from(err: AtomicWriteError) -> Self {
+        match err {
+            AtomicWriteError::MissingParentDirectory(path) => Self::MissingParentDirectory(path),
+            AtomicWriteError::Io { path, source } => Self::Io { path, source },
+        }
+    }
+}
+
+impl From<AtomicWriteError> for CheckpointError {
+    fn from(err: AtomicWriteError) -> Self {
+        match err {
+            AtomicWriteError::MissingParentDirectory(path) => Self::MissingParentDirectory(path),
+            AtomicWriteError::Io { path, source } => Self::Io { path, source },
+        }
+    }
 }
 
 /// Errors encountered when reading, validating, or persisting JSONL checkpoints.
@@ -126,17 +161,20 @@ pub enum CheckpointError {
         actual: String,
     },
 
+    #[error("checkpoint parent directory does not exist: '{}'", .0.display())]
+    MissingParentDirectory(PathBuf),
+
     #[error("checkpoint cue index {idx} out of bounds (document has {len} events)")]
-    OutOfBoundsCueIndex { idx: usize, len: usize },
+    OutOfBoundsCueIndex { idx: CueIndex, len: usize },
 
     #[error("checkpoint cue index {0} refers to a non-translatable event")]
-    NonTranslatableCueIndex(usize),
+    NonTranslatableCueIndex(CueIndex),
 
     #[error("checkpoint source hash mismatch at cue index {idx}")]
-    SourceHashMismatch { idx: usize },
+    SourceHashMismatch { idx: CueIndex },
 
     #[error("checkpoint is incomplete: {missing_count} translatable cue(s) missing")]
-    Incomplete { missing_count: usize },
+    IncompleteCheckpoint { missing_count: usize },
 }
 
 /// Errors from LLM HTTP transport, SSE streaming, or response parsing/validation.
