@@ -173,13 +173,33 @@ pub fn mask_cue(raw_text: &str, format: SubtitleFormat) -> MaskedCue {
     let leading_end = find_leading_tags_end(&normalized, format);
     let leading_tags = normalized[..leading_end].to_owned();
     let original_body = normalized[leading_end..].to_owned();
+    let (masked_text, placeholder_prefix, placeholders) = mask_body_spans(&original_body, format);
 
+    MaskedCue {
+        leading_tags,
+        original_body,
+        masked_text,
+        placeholder_prefix,
+        placeholders,
+    }
+}
+
+/// Normalizes line breaks and masks inline tags inside an already-extracted cue body
+/// without stripping leading override blocks.
+#[must_use]
+pub fn mask_body_inline_tags(body: &str, format: SubtitleFormat) -> String {
+    let normalized = normalize_to_prompt_breaks(body);
+    let (masked_text, _, _) = mask_body_spans(&normalized, format);
+    masked_text
+}
+
+fn mask_body_spans(original_body: &str, format: SubtitleFormat) -> (String, String, Vec<String>) {
     let inline_spans = match format {
-        SubtitleFormat::Ssa | SubtitleFormat::Ass => well_formed_brace_spans(&original_body),
-        SubtitleFormat::Srt => find_srt_inline_spans(&original_body),
+        SubtitleFormat::Ssa | SubtitleFormat::Ass => well_formed_brace_spans(original_body),
+        SubtitleFormat::Srt => find_srt_inline_spans(original_body),
     };
 
-    let placeholder_prefix = choose_collision_free_prefix(&original_body);
+    let placeholder_prefix = choose_collision_free_prefix(original_body);
 
     let mut masked_text = String::with_capacity(original_body.len());
     let mut placeholders = Vec::with_capacity(inline_spans.len());
@@ -198,13 +218,7 @@ pub fn mask_cue(raw_text: &str, format: SubtitleFormat) -> MaskedCue {
         masked_text.push_str(&original_body[cursor..]);
     }
 
-    MaskedCue {
-        leading_tags,
-        original_body,
-        masked_text,
-        placeholder_prefix,
-        placeholders,
-    }
+    (masked_text, placeholder_prefix, placeholders)
 }
 
 /// Validates LLM-translated masked text and restores its inline tag placeholders.
