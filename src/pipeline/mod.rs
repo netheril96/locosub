@@ -1,5 +1,11 @@
 pub mod chunker;
 pub mod prompt;
+pub mod runner;
+
+pub use runner::{
+    ExportRequest, ExportSummary, OutputTargets, Runner, TranslateRequest, TranslateSummary,
+    export_from_checkpoint,
+};
 
 use crate::llm::StreamEvent;
 
