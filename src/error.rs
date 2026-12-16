@@ -64,11 +64,8 @@ pub enum SubtitleError {
     #[error("unknown text encoding label '{0}'")]
     UnknownEncoding(String),
 
-    #[error("failed to decode input strictly as '{label}'")]
+    #[error("failed to decode input strictly as '{label}' (specify --encoding <LABEL> if needed)")]
     InvalidEncoding { label: String },
-
-    #[error("input bytes are neither valid UTF-8 nor UTF-16 with BOM; specify --encoding")]
-    AmbiguousEncoding,
 
     #[error("failed to parse {format} subtitle: {reason}")]
     Parse {
@@ -82,14 +79,20 @@ pub enum SubtitleError {
         reason: String,
     },
 
-    #[error("unsupported SSA/ASS feature: {0}")]
-    UnsupportedAssFeature(String),
+    #[error("subtitle file is empty")]
+    EmptyFile,
 
     #[error("unsupported control character in cue {cue_index}")]
     ControlCharacterInCue { cue_index: CueIndex },
 
     #[error("subtitle contains zero translatable cues")]
-    EmptyTranslatableSet,
+    NoTranslatableCues,
+
+    #[error("missing translation for cue index {cue_index}")]
+    MissingTranslation { cue_index: CueIndex },
+
+    #[error("cue index {cue_index} is out of bounds for subtitle document")]
+    InvalidCueIndex { cue_index: CueIndex },
 }
 
 /// Errors encountered when reading, validating, or persisting JSONL checkpoints.
