@@ -187,7 +187,7 @@ impl BatchSize {
 
 impl Default for BatchSize {
     fn default() -> Self {
-        Self(NonZeroUsize::new(DEFAULT_BATCH_SIZE).expect("DEFAULT_BATCH_SIZE must be non-zero"))
+        Self(const { NonZeroUsize::new(DEFAULT_BATCH_SIZE).unwrap() })
     }
 }
 
@@ -267,7 +267,7 @@ impl IdleTimeout {
 
 impl Default for IdleTimeout {
     fn default() -> Self {
-        Self(Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS))
+        Self::from_non_zero_secs(const { NonZeroU64::new(DEFAULT_IDLE_TIMEOUT_SECS).unwrap() })
     }
 }
 
@@ -711,12 +711,14 @@ impl Preset {
     /// Validates an already-parsed [`Url`] and constructs [`Preset::Custom`].
     ///
     /// # Errors
-    /// Returns [`DomainError::InvalidBaseUrl`] if the scheme is not `http`/`https`
-    /// or no host is present.
+    /// Returns [`DomainError::InvalidBaseUrl`] if the scheme is not `http`/`https`,
+    /// no host is present, or a query/fragment is included.
     pub fn from_url(mut url: Url) -> Result<Self, DomainError> {
         if !matches!(url.scheme(), "http" | "https")
             || url.cannot_be_a_base()
             || url.host_str().is_none_or(str::is_empty)
+            || url.query().is_some()
+            || url.fragment().is_some()
         {
             return Err(DomainError::InvalidBaseUrl(url.to_string()));
         }
@@ -804,11 +806,12 @@ impl ExtraBody {
     /// Parses a JSON string and validates it as an [`ExtraBody`].
     ///
     /// # Errors
-    /// Returns [`DomainError::ExtraBodyNotObject`] if the JSON is invalid or not an
-    /// object, or [`DomainError::ExtraBodyReservedKey`] if it sets a reserved key.
+    /// Returns [`DomainError::ExtraBodyInvalidJson`] if the input is malformed JSON,
+    /// [`DomainError::ExtraBodyNotObject`] if it is valid JSON but not an object,
+    /// or [`DomainError::ExtraBodyReservedKey`] if it sets a reserved key.
     pub fn from_json_str(raw: &str) -> Result<Self, DomainError> {
-        let value: serde_json::Value =
-            serde_json::from_str(raw).map_err(|_| DomainError::ExtraBodyNotObject)?;
+        let value: serde_json::Value = serde_json::from_str(raw)
+            .map_err(|err| DomainError::ExtraBodyInvalidJson(err.to_string()))?;
         Self::from_value(value)
     }
 
@@ -1021,7 +1024,9 @@ mod tests {
         ));
 
         assert_eq!(Temperature::new(0.0).expect("0.0 valid").get(), 0.0);
-        assert_eq!(Temperature::new(-0.0).expect("-0.0 valid").get(), 0.0);
+        let neg_zero = Temperature::new(-0.0).expect("-0.0 valid");
+        assert_eq!(neg_zero.get(), 0.0);
+        assert!(neg_zero.get().is_sign_positive());
         assert_eq!(Temperature::new(2.0).expect("2.0 valid").get(), 2.0);
         assert_eq!(Temperature::default().get(), DEFAULT_TEMPERATURE);
 
@@ -1102,6 +1107,14 @@ mod tests {
             Preset::custom("not-a-url"),
             Err(DomainError::InvalidBaseUrl(_))
         ));
+        assert!(matches!(
+            Preset::custom("https://api.example.com/v1?key=1"),
+            Err(DomainError::InvalidBaseUrl(_))
+        ));
+        assert!(matches!(
+            Preset::custom("https://api.example.com/v1#frag"),
+            Err(DomainError::InvalidBaseUrl(_))
+        ));
 
         let no_slash = Preset::custom("http://127.0.0.1:9000/v1").expect("valid http");
         let base = no_slash.base_url();
@@ -1141,9 +1154,17 @@ mod tests {
             Err(DomainError::ExtraBodyNotObject)
         );
         assert_eq!(
-            ExtraBody::from_json_str("{bad json"),
+            ExtraBody::from_json_str("42"),
             Err(DomainError::ExtraBodyNotObject)
         );
+        assert_eq!(
+            ExtraBody::from_json_str("null"),
+            Err(DomainError::ExtraBodyNotObject)
+        );
+        assert!(matches!(
+            ExtraBody::from_json_str("{bad json"),
+            Err(DomainError::ExtraBodyInvalidJson(_))
+        ));
 
         for reserved in ["messages", "stream", "model", "response_format"] {
             let payload = format!(r#"{{"{reserved}": 1}}"#);

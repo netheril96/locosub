@@ -10,7 +10,7 @@ use encoding_rs::Encoding;
 use crate::domain::{MAX_INPUT_FILE_BYTES, Sha256Hex, SubtitleFormat};
 use crate::error::SubtitleError;
 
-pub use doc::{RenderedDocument, SubtitleDocument, TranslatableCue};
+pub use doc::{RenderedDocument, RenderedOutput, SubtitleDocument, TranslatableCue};
 
 /// Strictly decoded subtitle text paired with its canonical lowercase encoding label.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,7 +97,7 @@ pub fn decode_subtitle_bytes(
     bytes: &[u8],
     explicit_encoding: Option<&str>,
 ) -> Result<DecodedText, SubtitleError> {
-    let (decoded, canonical_name) = if let Some(label) = explicit_encoding {
+    let (text, canonical_name) = if let Some(label) = explicit_encoding {
         let trimmed = label.trim();
         let encoding = Encoding::for_label(trimmed.as_bytes())
             .ok_or_else(|| SubtitleError::UnknownEncoding(trimmed.to_owned()))?;
@@ -107,7 +107,13 @@ pub fn decode_subtitle_bytes(
             .ok_or_else(|| SubtitleError::InvalidEncoding {
                 label: canonical.clone(),
             })?;
-        (cow.into_owned(), canonical)
+        let owned = cow.into_owned();
+        let stripped = if let Some(rest) = owned.strip_prefix('\u{FEFF}') {
+            rest.to_owned()
+        } else {
+            owned
+        };
+        (stripped, canonical)
     } else if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         let text = std::str::from_utf8(rest).map_err(|_| SubtitleError::InvalidEncoding {
             label: "utf-8".to_owned(),
@@ -124,12 +130,6 @@ pub fn decode_subtitle_bytes(
             label: "utf-8".to_owned(),
         })?;
         (text.to_owned(), "utf-8".to_owned())
-    };
-
-    let text = if let Some(stripped) = decoded.strip_prefix('\u{FEFF}') {
-        stripped.to_owned()
-    } else {
-        decoded
     };
 
     Ok(DecodedText {
@@ -262,6 +262,14 @@ mod tests {
             decode_subtitle_bytes(&utf8_bom, Some("UTF-8")).expect("explicit utf-8 bom");
         assert_eq!(dec_explicit_bom.text, "こんにちは");
         assert_eq!(dec_explicit_bom.encoding, "utf-8");
+
+        // Double UTF-8 BOM only strips a single BOM consistently across auto and explicit paths.
+        let double_bom = [0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF, b'H', b'i'];
+        let auto_double = decode_subtitle_bytes(&double_bom, None).expect("auto double bom");
+        let explicit_double =
+            decode_subtitle_bytes(&double_bom, Some("utf-8")).expect("explicit double bom");
+        assert_eq!(auto_double.text, "\u{FEFF}Hi");
+        assert_eq!(explicit_double.text, "\u{FEFF}Hi");
     }
 
     #[test]

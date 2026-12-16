@@ -32,8 +32,13 @@ pub enum DomainError {
     #[error("unsupported subtitle extension {}; expected .srt, .ssa, or .ass", ext.as_deref().unwrap_or("<none>"))]
     UnsupportedExtension { ext: Option<String> },
 
-    #[error("invalid base URL '{0}': expected an http:// or https:// URL with a host")]
+    #[error(
+        "invalid base URL '{0}': expected an http:// or https:// URL with a host and no query or fragment"
+    )]
     InvalidBaseUrl(String),
+
+    #[error("extra_body is not valid JSON: {0}")]
+    ExtraBodyInvalidJson(String),
 
     #[error("extra_body must be a JSON object")]
     ExtraBodyNotObject,
@@ -322,8 +327,38 @@ impl LocoSubError {
     #[must_use]
     pub const fn exit_code(&self) -> i32 {
         match self {
-            Self::Pipeline(PipelineError::Interrupted) => 130,
+            Self::Pipeline(
+                PipelineError::Interrupted | PipelineError::Llm(LlmError::Cancelled),
+            )
+            | Self::Llm(LlmError::Cancelled) => 130,
             _ => 1,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_code_maps_interrupted_and_cancelled_to_130() {
+        assert_eq!(
+            LocoSubError::Pipeline(PipelineError::Interrupted).exit_code(),
+            130
+        );
+        assert_eq!(LocoSubError::Llm(LlmError::Cancelled).exit_code(), 130);
+        assert_eq!(
+            LocoSubError::Pipeline(PipelineError::Llm(LlmError::Cancelled)).exit_code(),
+            130
+        );
+        assert_eq!(
+            LocoSubError::Domain(DomainError::EmptyString).exit_code(),
+            1
+        );
+        assert_eq!(
+            LocoSubError::Checkpoint(CheckpointError::NotFound(PathBuf::from("missing.jsonl")))
+                .exit_code(),
+            1
+        );
     }
 }

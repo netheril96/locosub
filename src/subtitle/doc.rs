@@ -20,11 +20,19 @@ pub struct TranslatableCue {
     pub masked: MaskedCue,
 }
 
-/// Serialized subtitle outputs (UTF-8 without BOM) produced by [`SubtitleDocument::render_document`].
+/// Serialized subtitle outputs (UTF-8 without BOM) matching [`OutputMode`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RenderedDocument {
-    pub replace: Option<String>,
-    pub bilingual: Option<String>,
+pub enum RenderedDocument {
+    Replace(String),
+    Bilingual(String),
+    Both { replace: String, bilingual: String },
+}
+
+/// Output from [`SubtitleDocument::render_document`] paired with any composer warnings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedOutput {
+    pub document: RenderedDocument,
+    pub warnings: Vec<String>,
 }
 
 /// Concrete subtitle document wrapping [`subcue::Subtitles`] and its source [`SubtitleFormat`].
@@ -180,7 +188,7 @@ impl SubtitleDocument {
         cues: &[TranslatableCue],
         translations: &HashMap<CueIndex, String>,
         output_mode: OutputMode,
-    ) -> Result<RenderedDocument, SubtitleError> {
+    ) -> Result<RenderedOutput, SubtitleError> {
         for cue in cues {
             if cue.cue_index.get() >= self.subtitles.cues.len() {
                 return Err(SubtitleError::InvalidCueIndex {
@@ -195,22 +203,19 @@ impl SubtitleDocument {
         }
 
         match output_mode {
-            OutputMode::Replace => Ok(RenderedDocument {
-                replace: Some(self.compose_with_mapper(
-                    cues,
-                    translations,
-                    |cue, translated| {
+            OutputMode::Replace => {
+                let (replace, warnings) =
+                    self.compose_with_mapper(cues, translations, |cue, translated| {
                         tags::render_replace(&cue.masked.leading_tags, translated, self.format)
-                    },
-                )?),
-                bilingual: None,
-            }),
-            OutputMode::Bilingual(config) => Ok(RenderedDocument {
-                replace: None,
-                bilingual: Some(self.compose_with_mapper(
-                    cues,
-                    translations,
-                    |cue, translated| {
+                    })?;
+                Ok(RenderedOutput {
+                    document: RenderedDocument::Replace(replace),
+                    warnings,
+                })
+            }
+            OutputMode::Bilingual(config) => {
+                let (bilingual, warnings) =
+                    self.compose_with_mapper(cues, translations, |cue, translated| {
                         tags::render_bilingual(
                             &cue.masked.leading_tags,
                             &cue.masked.original_body,
@@ -218,21 +223,19 @@ impl SubtitleDocument {
                             self.format,
                             config,
                         )
-                    },
-                )?),
-            }),
-            OutputMode::Both(config) => Ok(RenderedDocument {
-                replace: Some(self.compose_with_mapper(
-                    cues,
-                    translations,
-                    |cue, translated| {
+                    })?;
+                Ok(RenderedOutput {
+                    document: RenderedDocument::Bilingual(bilingual),
+                    warnings,
+                })
+            }
+            OutputMode::Both(config) => {
+                let (replace, mut warnings) =
+                    self.compose_with_mapper(cues, translations, |cue, translated| {
                         tags::render_replace(&cue.masked.leading_tags, translated, self.format)
-                    },
-                )?),
-                bilingual: Some(self.compose_with_mapper(
-                    cues,
-                    translations,
-                    |cue, translated| {
+                    })?;
+                let (bilingual, bi_warnings) =
+                    self.compose_with_mapper(cues, translations, |cue, translated| {
                         tags::render_bilingual(
                             &cue.masked.leading_tags,
                             &cue.masked.original_body,
@@ -240,9 +243,17 @@ impl SubtitleDocument {
                             self.format,
                             config,
                         )
-                    },
-                )?),
-            }),
+                    })?;
+                for warning in bi_warnings {
+                    if !warnings.contains(&warning) {
+                        warnings.push(warning);
+                    }
+                }
+                Ok(RenderedOutput {
+                    document: RenderedDocument::Both { replace, bilingual },
+                    warnings,
+                })
+            }
         }
     }
 
@@ -251,7 +262,7 @@ impl SubtitleDocument {
         cues: &[TranslatableCue],
         translations: &HashMap<CueIndex, String>,
         mut render_fn: F,
-    ) -> Result<String, SubtitleError>
+    ) -> Result<(String, Vec<String>), SubtitleError>
     where
         F: FnMut(&TranslatableCue, &str) -> String,
     {
@@ -273,11 +284,13 @@ impl SubtitleDocument {
             slot.text = render_fn(cue, translated);
         }
 
-        let (bytes, _warnings) = cloned.compose();
-        String::from_utf8(bytes).map_err(|err| SubtitleError::Serialize {
+        let (bytes, raw_warnings) = cloned.compose();
+        let text = String::from_utf8(bytes).map_err(|err| SubtitleError::Serialize {
             format: self.format,
             reason: err.to_string(),
-        })
+        })?;
+        let warnings = raw_warnings.into_iter().map(|w| format!("{w:?}")).collect();
+        Ok((text, warnings))
     }
 }
 
@@ -332,14 +345,16 @@ Plain line
                 }),
             )
             .expect("render both");
+        assert_eq!(both.warnings, Vec::<String>::new());
 
-        let replace = both.replace.expect("replace output");
+        let RenderedDocument::Both { replace, bilingual } = both.document else {
+            panic!("expected RenderedDocument::Both");
+        };
         assert!(!replace.starts_with('\u{FEFF}'));
         assert!(replace.contains("1\n00:00:01,000 --> 00:00:03,500 X1:10 X2:200 Y1:10 Y2:50\n"));
         assert!(replace.contains("{\\an8}<i>Primera</i> línea\nSegunda línea\n"));
         assert!(replace.contains("3\n00:00:05,000 --> 00:00:07,250\nLínea simple\n"));
 
-        let bilingual = both.bilingual.expect("bilingual output");
         assert!(!bilingual.starts_with('\u{FEFF}'));
         assert!(bilingual.contains(
             "{\\an8}<i>Primera</i> línea Segunda línea\n<i>First</i> line Second line\n"
@@ -375,6 +390,7 @@ Comment: 0,0:00:00.00,0:00:01.00,Default,Editor,0,0,0,,Translator note: keep int
 Dialogue: 0,0:00:01.00,0:00:03.50,Default,Alice,0,0,0,,{\\an8\\pos(640,50)}Hello, {\\i1}world{\\i0}, really!
 Dialogue: 1,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\\p1}m 0 0 l 100 0 100 100 0 100
 Dialogue: 0,0:00:06.50,0:00:08.00,Signs,SignActor,0,0,0,,ROAD CLOSED
+Dialogue: 0,0:00:08.10,0:00:08.40,Default,Bob,0,0,0,,こんにちは\\N世界
 Picture: 0,0:00:08.50,0:00:09.00,Default,,0,0,0,,image.png
 ";
 
@@ -382,19 +398,22 @@ Picture: 0,0:00:08.50,0:00:09.00,Default,,0,0,0,,image.png
         let skip = SkipStyles::from_csv("SIGNS");
         let cues = doc.extract_translatable_cues(&skip).expect("extract");
 
-        // Only the non-drawing Default Dialogue line is translatable.
-        assert_eq!(cues.len(), 1);
+        // The two non-drawing Default Dialogue lines are translatable.
+        assert_eq!(cues.len(), 2);
         assert_eq!(cues[0].prompt_id.get(), 1);
         assert_eq!(cues[0].speaker.as_deref(), Some("Alice"));
         assert_eq!(cues[0].style.as_deref(), Some("Default"));
         assert_eq!(cues[0].masked.leading_tags, r"{\an8\pos(640,50)}");
         assert_eq!(cues[0].masked.masked_text, "Hello, <t0>world<t1>, really!");
+        assert_eq!(cues[1].prompt_id.get(), 2);
+        assert_eq!(cues[1].speaker.as_deref(), Some("Bob"));
 
         let mut translations = HashMap::new();
         translations.insert(
             cues[0].cue_index,
             r"Hola, {\i1}mundo{\i0}, de verdad!".to_owned(),
         );
+        translations.insert(cues[1].cue_index, r"Hola\Nmundo".to_owned());
 
         let rendered = doc
             .render_document(
@@ -406,38 +425,50 @@ Picture: 0,0:00:08.50,0:00:09.00,Default,,0,0,0,,image.png
                 }),
             )
             .expect("render");
+        assert_eq!(rendered.warnings, Vec::<String>::new());
 
-        for out in [
-            rendered.replace.as_deref().expect("replace"),
-            rendered.bilingual.as_deref().expect("bilingual"),
-        ] {
+        let RenderedDocument::Both { replace, bilingual } = rendered.document else {
+            panic!("expected RenderedDocument::Both");
+        };
+
+        let comment_line =
+            "Comment: 0,0:00:00.00,0:00:01.00,Default,Editor,0,0,0,,Translator note: keep intact";
+        let drawing_line =
+            "Dialogue: 1,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\\p1}m 0 0 l 100 0 100 100 0 100";
+        let signs_line = "Dialogue: 0,0:00:06.50,0:00:08.00,Signs,SignActor,0,0,0,,ROAD CLOSED";
+        let picture_line = "Picture: 0,0:00:08.50,0:00:09.00,Default,,0,0,0,,image.png";
+
+        for out in [&replace, &bilingual] {
             assert!(!out.starts_with('\u{FEFF}'));
             assert!(out.contains("; Script generated by Aegisub"));
             assert!(out.contains("[Aegisub Project Garbage]\nLast Style Storage: Default"));
             assert!(out.contains("Style: Default,Arial,48,&H00FFFFFF"));
             assert!(out.contains("[Fonts]\nfontname: TestFont_0.ttf\n!!0123456789"));
-            assert!(out.contains(
-                "Comment: 0,0:00:00.00,0:00:01.00,Default,Editor,0,0,0,,Translator note: keep intact"
-            ));
-            assert!(out.contains(
-                "Dialogue: 1,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\\p1}m 0 0 l 100 0 100 100 0 100"
-            ));
-            assert!(
-                out.contains(
-                    "Dialogue: 0,0:00:06.50,0:00:08.00,Signs,SignActor,0,0,0,,ROAD CLOSED"
-                )
-            );
-            assert!(out.contains("Picture: 0,0:00:08.50,0:00:09.00,Default,,0,0,0,,image.png"));
+            assert!(out.contains(comment_line));
+            assert!(out.contains(drawing_line));
+            assert!(out.contains(signs_line));
+            assert!(out.contains(picture_line));
         }
 
-        let replace = rendered.replace.expect("replace");
-        assert!(replace.contains(
-            "Dialogue: 0,0:00:01.00,0:00:03.50,Default,Alice,0,0,0,,{\\an8\\pos(640,50)}Hola, {\\i1}mundo{\\i0}, de verdad!"
-        ));
+        let replace_alice = "Dialogue: 0,0:00:01.00,0:00:03.50,Default,Alice,0,0,0,,{\\an8\\pos(640,50)}Hola, {\\i1}mundo{\\i0}, de verdad!";
+        let replace_bob = "Dialogue: 0,0:00:08.10,0:00:08.40,Default,Bob,0,0,0,,Hola\\Nmundo";
+        let pos_comment = replace.find(comment_line).expect("comment");
+        let pos_alice = replace.find(replace_alice).expect("alice");
+        let pos_drawing = replace.find(drawing_line).expect("drawing");
+        let pos_signs = replace.find(signs_line).expect("signs");
+        let pos_bob = replace.find(replace_bob).expect("bob");
+        let pos_picture = replace.find(picture_line).expect("picture");
+        assert!(pos_comment < pos_alice);
+        assert!(pos_alice < pos_drawing);
+        assert!(pos_drawing < pos_signs);
+        assert!(pos_signs < pos_bob);
+        assert!(pos_bob < pos_picture);
 
-        let bilingual = rendered.bilingual.expect("bilingual");
         assert!(bilingual.contains(
             "Dialogue: 0,0:00:01.00,0:00:03.50,Default,Alice,0,0,0,,{\\an8\\pos(640,50)}Hola, {\\i1}mundo{\\i0}, de verdad!\\NHello, {\\i1}world{\\i0}, really!"
+        ));
+        assert!(bilingual.contains(
+            "Dialogue: 0,0:00:08.10,0:00:08.40,Default,Bob,0,0,0,,Hola mundo\\Nこんにちは世界"
         ));
     }
 
@@ -470,9 +501,16 @@ Dialogue: Marked=0,0:00:01.00,0:00:03.00,Default,Bob,0,0,0,,Legacy SSA line
         let rendered = doc
             .render_document(&cues, &translations, OutputMode::Replace)
             .expect("render");
-        let out = rendered.replace.expect("replace");
+        assert_eq!(rendered.warnings, Vec::<String>::new());
+
+        let RenderedDocument::Replace(out) = rendered.document else {
+            panic!("expected RenderedDocument::Replace");
+        };
+        assert!(out.contains("ScriptType: v4.00+"));
+        assert!(out.contains("[V4+ Styles]\nFormat: Name, Fontname,"));
         assert!(out.contains("Style: Default,Arial,20,&H00FFFFFF"));
-        assert!(out.contains("Línea SSA"));
+        assert!(out.contains("[Events]\nFormat: Layer, Start, End,"));
+        assert!(out.contains("Dialogue: 0,0:00:01.00,0:00:03.00,Default,Bob,0,0,0,,Línea SSA"));
     }
 
     #[test]
