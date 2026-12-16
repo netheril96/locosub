@@ -1,4 +1,7 @@
+pub mod openai;
 pub mod parse;
+
+pub use openai::{OpenAiClient, OpenAiClientConfig};
 
 use std::future::Future;
 
