@@ -11,6 +11,7 @@ dirs = "6"
 encoding_rs = "0.8"
 futures-util = "0.3"
 hex = "0.4"
+indicatif = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -18,10 +19,16 @@ sha2 = "0.10"
 subcue = "0.1"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "io-util", "net"] }
 tokio-util = "0.7"
 toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
 
 [lints.rust]
 unsafe_code = "forbid"
