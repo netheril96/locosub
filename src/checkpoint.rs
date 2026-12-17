@@ -4,7 +4,6 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 
 use crate::domain::{CueIndex, ModelId, Sha256Hex, SkipStyles, SourceLang, TargetLang};
 use crate::error::{AtomicWriteError, CheckpointError};
@@ -165,10 +164,14 @@ pub fn write_atomic(dest_path: &Path, bytes: &[u8]) -> Result<(), AtomicWriteErr
         ));
     }
 
-    let mut tmp = NamedTempFile::new_in(parent).map_err(|source| AtomicWriteError::Io {
-        path: dest_path.to_path_buf(),
-        source,
-    })?;
+    let mut tmp = tempfile::Builder::new()
+        .make_in(parent, |path| {
+            OpenOptions::new().write(true).create_new(true).open(path)
+        })
+        .map_err(|source| AtomicWriteError::Io {
+            path: dest_path.to_path_buf(),
+            source,
+        })?;
 
     tmp.write_all(bytes)
         .and_then(|()| tmp.as_file().sync_all())
@@ -1069,6 +1072,42 @@ Dialogue: 0,0:00:03.00,0:00:04.00,Signs,,0,0,0,,SIGN
             write_atomic(&sub_dir, b"fail"),
             Err(AtomicWriteError::Io { .. })
         ));
+        let leftover: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("readdir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp"))
+            .collect();
+        assert!(leftover.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_respects_process_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ref_path = dir.path().join("reference.srt");
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&ref_path)
+            .expect("create reference file");
+
+        let target = dir.path().join("atomic.srt");
+        write_atomic(&target, b"1\n00:00:01,000 --> 00:00:02,000\nHi\n").expect("write_atomic");
+
+        let expected_mode = std::fs::metadata(&ref_path)
+            .expect("ref meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        let actual_mode = std::fs::metadata(&target)
+            .expect("target meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(actual_mode, expected_mode);
+
         let leftover: Vec<_> = std::fs::read_dir(dir.path())
             .expect("readdir")
             .filter_map(Result::ok)
