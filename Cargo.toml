@@ -19,7 +19,7 @@ sha2 = "0.10"
 subcue = "0.1"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "io-util", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "io-util", "net", "process"] }
 tokio-util = "0.7"
 toml = "0.8"
 tracing = "0.1"

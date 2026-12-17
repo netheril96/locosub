@@ -37,6 +37,11 @@ pub const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
 pub const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 pub const MAX_SSE_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
+pub const VIDEO_CONTAINER_EXTENSIONS: &[&str] = &[
+    "mkv", "mp4", "m4v", "mov", "webm", "avi", "ts", "m2ts", "mts", "flv", "wmv", "ogv", "mpg",
+    "mpeg",
+];
+
 // ---------------------------------------------------------------------------
 // Cue & prompt identifiers
 // ---------------------------------------------------------------------------
@@ -626,6 +631,35 @@ impl SubtitleFormat {
 impl fmt::Display for SubtitleFormat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.extension())
+    }
+}
+
+/// Classified input media kind inferred from a file path's extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InputKind {
+    Subtitle(SubtitleFormat),
+    VideoContainer,
+}
+
+impl InputKind {
+    /// Infers the input kind from `path`'s final extension (case-insensitive).
+    ///
+    /// # Errors
+    /// Returns [`DomainError::UnsupportedInputExtension`] if the extension is missing or
+    /// is neither a supported subtitle format (`.srt`, `.ssa`, `.ass`) nor a supported
+    /// video container extension.
+    pub fn from_path_extension(path: &Path) -> Result<Self, DomainError> {
+        let ext_os = path.extension();
+        let ext_str = ext_os.and_then(|e| e.to_str());
+        match ext_str.map(str::to_ascii_lowercase).as_deref() {
+            Some("srt") => Ok(Self::Subtitle(SubtitleFormat::Srt)),
+            Some("ssa") => Ok(Self::Subtitle(SubtitleFormat::Ssa)),
+            Some("ass") => Ok(Self::Subtitle(SubtitleFormat::Ass)),
+            Some(ext) if VIDEO_CONTAINER_EXTENSIONS.contains(&ext) => Ok(Self::VideoContainer),
+            _ => Err(DomainError::UnsupportedInputExtension {
+                ext: ext_os.map(|e| e.to_string_lossy().into_owned()),
+            }),
+        }
     }
 }
 
@@ -1219,6 +1253,54 @@ mod tests {
         assert!(matches!(
             SubtitleFormat::from_path_extension(Path::new("ep01")),
             Err(DomainError::UnsupportedExtension { ext: None })
+        ));
+    }
+
+    #[test]
+    fn input_kind_from_path_extension() {
+        assert_eq!(
+            InputKind::from_path_extension(Path::new("ep01.srt")),
+            Ok(InputKind::Subtitle(SubtitleFormat::Srt))
+        );
+        assert_eq!(
+            InputKind::from_path_extension(Path::new("show.S01E01.1080p.SSA")),
+            Ok(InputKind::Subtitle(SubtitleFormat::Ssa))
+        );
+        assert_eq!(
+            InputKind::from_path_extension(Path::new("movie.Ass")),
+            Ok(InputKind::Subtitle(SubtitleFormat::Ass))
+        );
+
+        for ext in VIDEO_CONTAINER_EXTENSIONS {
+            let lower = format!("My.Movie.2025.{ext}");
+            assert_eq!(
+                InputKind::from_path_extension(Path::new(&lower)),
+                Ok(InputKind::VideoContainer),
+                "expected VideoContainer for {lower}"
+            );
+            let upper = format!("My.Movie.2025.{}", ext.to_ascii_uppercase());
+            assert_eq!(
+                InputKind::from_path_extension(Path::new(&upper)),
+                Ok(InputKind::VideoContainer),
+                "expected VideoContainer for {upper}"
+            );
+        }
+
+        assert!(matches!(
+            InputKind::from_path_extension(Path::new("ep01.vtt")),
+            Err(DomainError::UnsupportedInputExtension { ext: Some(ref e) }) if e == "vtt"
+        ));
+        assert!(matches!(
+            InputKind::from_path_extension(Path::new("movie.")),
+            Err(DomainError::UnsupportedInputExtension { ext: Some(ref e) }) if e.is_empty()
+        ));
+        assert!(matches!(
+            InputKind::from_path_extension(Path::new("movie")),
+            Err(DomainError::UnsupportedInputExtension { ext: None })
+        ));
+        assert!(matches!(
+            InputKind::from_path_extension(Path::new(".mkv")),
+            Err(DomainError::UnsupportedInputExtension { ext: None })
         ));
     }
 

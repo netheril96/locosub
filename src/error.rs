@@ -33,6 +33,12 @@ pub enum DomainError {
     UnsupportedExtension { ext: Option<String> },
 
     #[error(
+        "unsupported input extension {}; expected a subtitle (.srt, .ssa, .ass) or supported video file",
+        ext.as_deref().unwrap_or("<none>")
+    )]
+    UnsupportedInputExtension { ext: Option<String> },
+
+    #[error(
         "invalid base URL '{0}': expected an http:// or https:// URL with a host and no query or fragment"
     )]
     InvalidBaseUrl(String),
@@ -272,11 +278,71 @@ pub enum ConfigError {
     PathCollision { kind: String, path: PathBuf },
 }
 
+/// Errors encountered when probing or extracting subtitles from video containers.
+#[derive(Debug, Error)]
+pub enum MediaError {
+    #[error("media extraction cancelled")]
+    Cancelled,
+
+    #[error(
+        "required media tool '{tool}' is not available (install ffmpeg/ffprobe and ensure it is on PATH): {reason}"
+    )]
+    ToolUnavailable { tool: String, reason: String },
+
+    #[error("media I/O error at '{}': {source}", path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("input media path is not a regular file: '{}'", .0.display())]
+    NotRegularFile(PathBuf),
+
+    #[error("{tool} output exceeded maximum allowed size of {max_bytes} bytes")]
+    OutputTooLarge { tool: String, max_bytes: u64 },
+
+    #[error("invalid ffprobe output for '{}': {reason}", path.display())]
+    InvalidProbeOutput { path: PathBuf, reason: String },
+
+    #[error("video file '{}' contains no subtitle streams", .0.display())]
+    NoSubtitleStream(PathBuf),
+
+    #[error(
+        "first subtitle stream in '{}' uses unsupported codec '{}' (supported: subrip/srt, ass, ssa, mov_text)",
+        path.display(),
+        codec
+    )]
+    UnsupportedSubtitleCodec { path: PathBuf, codec: String },
+
+    #[error(
+        "{tool} failed for '{}' ({}): {detail}",
+        path.display(),
+        format_exit_status(*status)
+    )]
+    FfmpegFailed {
+        tool: String,
+        path: PathBuf,
+        status: Option<i32>,
+        detail: String,
+    },
+}
+
+fn format_exit_status(status: Option<i32>) -> String {
+    status.map_or_else(
+        || "terminated by signal".to_owned(),
+        |code| format!("exit code {code}"),
+    )
+}
+
 /// Errors from the translation pipeline orchestration.
 #[derive(Debug, Error)]
 pub enum PipelineError {
     #[error(transparent)]
     Subtitle(#[from] SubtitleError),
+
+    #[error(transparent)]
+    Media(#[from] MediaError),
 
     #[error(transparent)]
     Checkpoint(#[from] CheckpointError),
@@ -310,6 +376,9 @@ pub enum LocoSubError {
     Subtitle(#[from] SubtitleError),
 
     #[error(transparent)]
+    Media(#[from] MediaError),
+
+    #[error(transparent)]
     Checkpoint(#[from] CheckpointError),
 
     #[error(transparent)]
@@ -328,9 +397,12 @@ impl LocoSubError {
     pub const fn exit_code(&self) -> i32 {
         match self {
             Self::Pipeline(
-                PipelineError::Interrupted | PipelineError::Llm(LlmError::Cancelled),
+                PipelineError::Interrupted
+                | PipelineError::Llm(LlmError::Cancelled)
+                | PipelineError::Media(MediaError::Cancelled),
             )
-            | Self::Llm(LlmError::Cancelled) => 130,
+            | Self::Llm(LlmError::Cancelled)
+            | Self::Media(MediaError::Cancelled) => 130,
             _ => 1,
         }
     }
@@ -350,6 +422,16 @@ mod tests {
         assert_eq!(
             LocoSubError::Pipeline(PipelineError::Llm(LlmError::Cancelled)).exit_code(),
             130
+        );
+        assert_eq!(LocoSubError::Media(MediaError::Cancelled).exit_code(), 130);
+        assert_eq!(
+            LocoSubError::Pipeline(PipelineError::Media(MediaError::Cancelled)).exit_code(),
+            130
+        );
+        assert_eq!(
+            LocoSubError::Media(MediaError::NoSubtitleStream(PathBuf::from("movie.mkv")))
+                .exit_code(),
+            1
         );
         assert_eq!(
             LocoSubError::Domain(DomainError::EmptyString).exit_code(),
