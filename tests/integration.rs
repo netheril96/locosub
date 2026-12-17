@@ -70,6 +70,10 @@ impl MockOpenAiServer {
         self.state.lock().expect("lock state").chat_calls.clone()
     }
 
+    fn models_calls(&self) -> usize {
+        self.state.lock().expect("lock state").models_calls
+    }
+
     async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -286,9 +290,21 @@ fn isolated_bin_cmd(home_dir: &Path) -> assert_cmd::Command {
 }
 
 async fn run_cli(home_dir: &Path, args: Vec<String>) -> std::process::Output {
+    run_cli_with_path(home_dir, None, args).await
+}
+
+async fn run_cli_with_path(
+    home_dir: &Path,
+    path_override: Option<&Path>,
+    args: Vec<String>,
+) -> std::process::Output {
     let home = home_dir.to_path_buf();
+    let path_env = path_override.map(Path::to_path_buf);
     tokio::task::spawn_blocking(move || {
         let mut cmd = isolated_bin_cmd(&home);
+        if let Some(path_dir) = path_env {
+            cmd.env("PATH", path_dir);
+        }
         cmd.args(&args);
         cmd.output().expect("execute locosub binary")
     })
@@ -780,7 +796,7 @@ fn e2e_fail_fast_exit_codes_for_invalid_inputs_and_collisions() {
         .args(["translate", &vtt.display().to_string(), "-t", "es"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("unsupported subtitle extension"));
+        .stderr(predicate::str::contains("unsupported input extension"));
 
     // 2. Invalid UTF-8 without --encoding
     let bad_utf8 = root.path().join("sjis.srt");
@@ -836,4 +852,343 @@ fn e2e_fail_fast_exit_codes_for_invalid_inputs_and_collisions() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("path collision"));
+}
+
+#[cfg(unix)]
+mod unix_video_e2e {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn write_executable(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, body).expect("write script");
+        let mut perms = fs::metadata(&path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).expect("chmod");
+        path
+    }
+
+    fn setup_fake_ass_tools(bin_dir: &Path, ass_payload: &str, temp_log: Option<&Path>) {
+        write_executable(
+            bin_dir,
+            "ffprobe",
+            "#!/bin/sh\nprintf '{\"streams\":[{\"codec_name\":\"ass\"}]}'\n",
+        );
+
+        let escaped_ass = ass_payload.replace('\'', "'\\''");
+        let log_line = temp_log.map_or_else(String::new, |p| {
+            format!("printf '%s\\n' \"$last\" >> \"{}\"\n", p.display())
+        });
+        write_executable(
+            bin_dir,
+            "ffmpeg",
+            &format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"-version\" ]; then exit 0; fi\n\
+                 last=\"\"\n\
+                 for arg in \"$@\"; do last=\"$arg\"; done\n\
+                 {log_line}\
+                 printf '%s' '{escaped_ass}' > \"$last\"\n"
+            ),
+        );
+    }
+
+    fn assert_no_temp_extractions(dir: &Path) {
+        let leftover: Vec<_> = fs::read_dir(dir)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".locosub-extract-")
+            })
+            .collect();
+        assert!(leftover.is_empty(), "temp file leaked: {leftover:?}");
+    }
+
+    #[tokio::test]
+    async fn e2e_video_mkv_translate_extracts_and_cleans_temp_file() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let home = root.path().join("home");
+        let bin_dir = root.path().join("bin");
+        let work = root.path().join("my video dir");
+        fs::create_dir_all(&home).expect("mkdir home");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        fs::create_dir_all(&work).expect("mkdir work");
+
+        let ass_payload = "\
+[Script Info]
+Title: Video ASS
+ScriptType: v4.00+
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,Alice,0,0,0,,Hello from MKV
+Dialogue: 0,0:00:04.00,0:00:06.00,Default,Bob,0,0,0,,Second line
+";
+        let temp_log = root.path().join("extracted_paths.log");
+        setup_fake_ass_tools(&bin_dir, ass_payload, Some(&temp_log));
+
+        let video_path = work.join("Movie.2025.mkv");
+        fs::write(&video_path, b"fake mkv container").expect("write video");
+
+        let server = MockOpenAiServer::start(MockServerConfig {
+            models: vec!["local-qwen".to_owned()],
+            drop_from_chat_call: None,
+        })
+        .await;
+
+        let out = run_cli_with_path(
+            &home,
+            Some(&bin_dir),
+            vec![
+                "translate".into(),
+                video_path.display().to_string(),
+                "-t".into(),
+                "Spanish".into(),
+                "--base-url".into(),
+                server.base_url.clone(),
+            ],
+        )
+        .await;
+        assert!(
+            out.status.success(),
+            "video translate failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let logged_temp = fs::read_to_string(&temp_log).expect("read temp log");
+        let extracted_path = PathBuf::from(logged_temp.trim());
+        assert_eq!(extracted_path.parent(), Some(work.as_path()));
+        assert!(!extracted_path.exists());
+        assert_no_temp_extractions(&work);
+
+        let out_ass_path = work.join("Movie.2025.spanish.ass");
+        assert!(out_ass_path.exists());
+        let out_ass_bytes = fs::read(&out_ass_path).expect("read out ass");
+        let out_ass = assert_utf8_no_bom(&out_ass_bytes);
+        assert!(out_ass.contains("TR[1] Hello from MKV"));
+        assert!(out_ass.contains("TR[2] Second line"));
+        assert!(!work.join("Movie.2025.mkv.spanish.locosub.jsonl").exists());
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn e2e_video_missing_ffmpeg_fails_fast_with_zero_llm_requests() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let home = root.path().join("home");
+        let empty_bin = root.path().join("empty_bin");
+        fs::create_dir_all(&home).expect("mkdir home");
+        fs::create_dir_all(&empty_bin).expect("mkdir empty_bin");
+
+        let video_path = root.path().join("movie.mkv");
+        fs::write(&video_path, b"fake mkv").expect("write video");
+
+        let server = MockOpenAiServer::start(MockServerConfig {
+            models: vec!["local-qwen".to_owned()],
+            drop_from_chat_call: None,
+        })
+        .await;
+
+        let out = run_cli_with_path(
+            &home,
+            Some(&empty_bin),
+            vec![
+                "translate".into(),
+                video_path.display().to_string(),
+                "-t".into(),
+                "Spanish".into(),
+                "--base-url".into(),
+                server.base_url.clone(),
+            ],
+        )
+        .await;
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("ffmpeg"), "unexpected stderr: {stderr}");
+        assert_eq!(server.models_calls(), 0);
+        assert_eq!(server.chat_calls(), Vec::<Vec<usize>>::new());
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn e2e_video_resume_after_partial_crash() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let home = root.path().join("home");
+        let bin_dir = root.path().join("bin");
+        let work = root.path().join("resume video");
+        fs::create_dir_all(&home).expect("mkdir home");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        fs::create_dir_all(&work).expect("mkdir work");
+
+        let ass_payload = "\
+[Script Info]
+ScriptType: v4.00+
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Cue one
+Dialogue: 0,0:00:02.10,0:00:03.00,Default,,0,0,0,,Cue two
+Dialogue: 0,0:00:03.10,0:00:04.00,Default,,0,0,0,,Cue three
+Dialogue: 0,0:00:04.10,0:00:05.00,Default,,0,0,0,,Cue four
+";
+        setup_fake_ass_tools(&bin_dir, ass_payload, None);
+
+        let video_path = work.join("ep.mkv");
+        fs::write(&video_path, b"fake mkv").expect("write video");
+
+        let crashing_server = MockOpenAiServer::start(MockServerConfig {
+            models: vec!["model-a".to_owned()],
+            drop_from_chat_call: Some(2),
+        })
+        .await;
+
+        let first_run = run_cli_with_path(
+            &home,
+            Some(&bin_dir),
+            vec![
+                "translate".into(),
+                video_path.display().to_string(),
+                "-t".into(),
+                "French".into(),
+                "--base-url".into(),
+                crashing_server.base_url.clone(),
+                "--batch-size".into(),
+                "2".into(),
+                "--gap-ms".into(),
+                "0".into(),
+            ],
+        )
+        .await;
+        assert!(!first_run.status.success());
+        assert!(work.join("ep.mkv.french.locosub.jsonl").exists());
+        assert!(!work.join("ep.french.ass").exists());
+        assert_no_temp_extractions(&work);
+        crashing_server.shutdown().await;
+
+        let resume_server = MockOpenAiServer::start(MockServerConfig {
+            models: vec!["model-a".to_owned()],
+            drop_from_chat_call: None,
+        })
+        .await;
+
+        let resumed_run = run_cli_with_path(
+            &home,
+            Some(&bin_dir),
+            vec![
+                "translate".into(),
+                video_path.display().to_string(),
+                "-t".into(),
+                "French".into(),
+                "--base-url".into(),
+                resume_server.base_url.clone(),
+                "--batch-size".into(),
+                "2".into(),
+                "--gap-ms".into(),
+                "0".into(),
+            ],
+        )
+        .await;
+        assert!(
+            resumed_run.status.success(),
+            "resumed video run failed: {}",
+            String::from_utf8_lossy(&resumed_run.stderr)
+        );
+        assert_eq!(
+            resume_server.chat_calls(),
+            vec![vec![3, 4]],
+            "resumed video run must only request remaining cues [3, 4]"
+        );
+        assert_no_temp_extractions(&work);
+        assert!(!work.join("ep.mkv.french.locosub.jsonl").exists());
+
+        let final_ass = fs::read_to_string(work.join("ep.french.ass")).expect("read final ass");
+        assert!(final_ass.contains("TR[1] Cue one"));
+        assert!(final_ass.contains("TR[4] Cue four"));
+
+        resume_server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn e2e_video_export_from_checkpoint_zero_llm() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let home = root.path().join("home");
+        let bin_dir = root.path().join("bin");
+        let work = root.path().join("export video");
+        fs::create_dir_all(&home).expect("mkdir home");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        fs::create_dir_all(&work).expect("mkdir work");
+
+        let ass_payload = "\
+[Script Info]
+ScriptType: v4.00+
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello
+Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,World
+";
+        setup_fake_ass_tools(&bin_dir, ass_payload, None);
+
+        let video_path = work.join("show.mkv");
+        fs::write(&video_path, b"fake mkv").expect("write video");
+
+        let server = MockOpenAiServer::start(MockServerConfig {
+            models: vec!["m1".to_owned()],
+            drop_from_chat_call: None,
+        })
+        .await;
+
+        let tr_out = run_cli_with_path(
+            &home,
+            Some(&bin_dir),
+            vec![
+                "translate".into(),
+                video_path.display().to_string(),
+                "-t".into(),
+                "German".into(),
+                "--base-url".into(),
+                server.base_url.clone(),
+                "--keep-checkpoint".into(),
+            ],
+        )
+        .await;
+        assert!(
+            tr_out.status.success(),
+            "translate failed: {}",
+            String::from_utf8_lossy(&tr_out.stderr)
+        );
+        server.shutdown().await;
+
+        assert!(work.join("show.mkv.german.locosub.jsonl").exists());
+        assert_no_temp_extractions(&work);
+
+        let exp_out = run_cli_with_path(
+            &home,
+            Some(&bin_dir),
+            vec![
+                "export".into(),
+                video_path.display().to_string(),
+                "-t".into(),
+                "German".into(),
+                "--output-mode".into(),
+                "bilingual".into(),
+            ],
+        )
+        .await;
+        assert!(
+            exp_out.status.success(),
+            "video export failed: {}",
+            String::from_utf8_lossy(&exp_out.stderr)
+        );
+        assert_no_temp_extractions(&work);
+
+        let bi_ass = fs::read_to_string(work.join("show.german.bi.ass")).expect("read bi ass");
+        assert!(bi_ass.contains("TR[1] Hello\\NHello"));
+        assert!(bi_ass.contains("TR[2] World\\NWorld"));
+    }
 }

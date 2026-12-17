@@ -15,7 +15,7 @@ use crate::error::ConfigError;
 #[command(
     name = "locosub",
     version,
-    about = "Translate .srt, .ssa, and .ass subtitle files using local OpenAI-compatible LLM servers"
+    about = "Translate subtitle (.srt, .ssa, .ass) and video files using local OpenAI-compatible LLM servers"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -25,9 +25,9 @@ pub struct Cli {
 /// Top-level `locosub` subcommands.
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
-    /// Translate an .srt, .ssa, or .ass subtitle file.
+    /// Translate a subtitle (.srt, .ssa, .ass) or video file.
     Translate(Box<TranslateArgs>),
-    /// Export subtitle outputs directly from a completed JSONL checkpoint (no LLM calls).
+    /// Export subtitle outputs for a subtitle (.srt, .ssa, .ass) or video file from a checkpoint (no LLM calls).
     Export(ExportArgs),
     /// List models currently exposed by the configured OpenAI-compatible endpoint.
     Models(ModelsArgs),
@@ -143,7 +143,7 @@ impl From<CliBilingualLineBreaks> for BilingualLineBreaks {
 /// CLI arguments for `locosub translate`.
 #[derive(Debug, Clone, Args)]
 pub struct TranslateArgs {
-    /// Input subtitle file (.srt, .ssa, or .ass).
+    /// Input subtitle (.srt, .ssa, .ass) or supported video file.
     #[arg(value_name = "INPUT")]
     pub input: PathBuf,
 
@@ -324,7 +324,7 @@ impl TranslateArgs {
         .required(true)
 ))]
 pub struct ExportArgs {
-    /// Input subtitle file (.srt, .ssa, or .ass).
+    /// Input subtitle (.srt, .ssa, .ass) or supported video file.
     #[arg(value_name = "INPUT")]
     pub input: PathBuf,
 
@@ -537,6 +537,36 @@ mod tests {
         assert!(!help_text.contains("(default: lmstudio)"));
         assert!(!help_text.contains("--format"));
         assert!(help_text.contains("300"));
+        assert!(help_text.contains("video"));
+    }
+
+    #[test]
+    fn translate_and_export_accept_video_container_inputs() {
+        let tr_cli = Cli::try_parse_from(["locosub", "translate", "My.Movie.mkv", "-t", "es"])
+            .expect("translate video cli");
+        let Command::Translate(tr_args) = tr_cli.command else {
+            panic!("expected translate");
+        };
+        let resolved_tr = tr_args
+            .resolve(&FileConfig::default(), no_env)
+            .expect("resolve video translate");
+        assert_eq!(
+            resolved_tr.input_kind,
+            crate::domain::InputKind::VideoContainer
+        );
+
+        let exp_cli = Cli::try_parse_from(["locosub", "export", "My.Movie.mp4", "-t", "es"])
+            .expect("export video cli");
+        let Command::Export(exp_args) = exp_cli.command else {
+            panic!("expected export");
+        };
+        let resolved_exp = exp_args
+            .resolve(&FileConfig::default())
+            .expect("resolve video export");
+        assert_eq!(
+            resolved_exp.input_kind,
+            crate::domain::InputKind::VideoContainer
+        );
     }
 
     #[test]

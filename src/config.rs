@@ -312,8 +312,7 @@ pub fn resolve_translate(
     file_config: &FileConfig,
     env_get: impl Fn(&str) -> Option<String>,
 ) -> Result<ResolvedTranslate, ConfigError> {
-    let format = SubtitleFormat::from_path_extension(&overrides.input_path)?;
-    let input_kind = InputKind::Subtitle(format);
+    let input_kind = InputKind::from_path_extension(&overrides.input_path)?;
 
     let client_config = resolve_client_config(
         overrides.preset,
@@ -529,8 +528,7 @@ pub fn resolve_export(
     overrides: ExportOverrides,
     file_config: &FileConfig,
 ) -> Result<ResolvedExport, ConfigError> {
-    let format = SubtitleFormat::from_path_extension(&overrides.input_path)?;
-    let input_kind = InputKind::Subtitle(format);
+    let input_kind = InputKind::from_path_extension(&overrides.input_path)?;
 
     let output_mode = resolve_output_mode(
         overrides.output_mode,
@@ -1855,5 +1853,109 @@ keep_checkpoint = true
                 config: BilingualConfig::default(),
             }
         );
+    }
+
+    #[test]
+    fn video_container_resolution_and_stage2_derivation_and_collisions() {
+        let dir = TempDir::new().expect("temp dir");
+
+        for name in ["movie.mkv", "clip.mp4", "Clip.MOV"] {
+            let video = dir.path().join(name);
+            let res_tr = resolve_translate(
+                base_translate(video.clone(), "zh-CN"),
+                &FileConfig::default(),
+                no_env,
+            )
+            .expect("video translate stage 1");
+            assert_eq!(res_tr.input_kind, InputKind::VideoContainer);
+
+            let res_exp = resolve_export(
+                ExportOverrides {
+                    input_path: video,
+                    target: Some("zh-CN".to_owned()),
+                    ..ExportOverrides::default()
+                },
+                &FileConfig::default(),
+            )
+            .expect("video export stage 1");
+            assert_eq!(res_exp.input_kind, InputKind::VideoContainer);
+        }
+
+        // Unsupported extensions fail fast with DomainError::UnsupportedInputExtension.
+        for bad in ["ep01.vtt", "no_ext"] {
+            let err_tr = resolve_translate(
+                base_translate(dir.path().join(bad), "es"),
+                &FileConfig::default(),
+                no_env,
+            )
+            .expect_err("bad ext must fail");
+            assert!(matches!(
+                err_tr,
+                ConfigError::Domain(DomainError::UnsupportedInputExtension { .. })
+            ));
+
+            let err_exp = resolve_export(
+                ExportOverrides {
+                    input_path: dir.path().join(bad),
+                    target: Some("es".to_owned()),
+                    ..ExportOverrides::default()
+                },
+                &FileConfig::default(),
+            )
+            .expect_err("bad export ext must fail");
+            assert!(matches!(
+                err_exp,
+                ConfigError::Domain(DomainError::UnsupportedInputExtension { .. })
+            ));
+        }
+
+        // Stage-1 explicit collisions against video path fail fast.
+        let movie = dir.path().join("My.Movie.mkv");
+        fs::write(&movie, b"stub").expect("write video");
+        let mut out_video = base_translate(movie.clone(), "zh-CN");
+        out_video.output = Some(movie.clone());
+        assert!(matches!(
+            resolve_translate(out_video, &FileConfig::default(), no_env),
+            Err(ConfigError::PathCollision { ref kind, .. }) if kind == "output == input"
+        ));
+
+        let mut cp_video = base_translate(movie.clone(), "zh-CN");
+        cp_video.checkpoint = Some(movie.clone());
+        assert!(matches!(
+            resolve_translate(cp_video, &FileConfig::default(), no_env),
+            Err(ConfigError::PathCollision { ref kind, .. }) if kind == "checkpoint == input"
+        ));
+
+        // Stage-2 derives <video_stem>.<target>.<sub_ext> and .bi.<sub_ext>.
+        let mut both_tr = base_translate(movie.clone(), "zh-CN");
+        both_tr.output_mode = Some(OutputModeChoice::Both);
+        let res_both = resolve_translate(both_tr, &FileConfig::default(), no_env).expect("stage 1");
+        let temp_ass = dir.path().join(".locosub-extract-abc.ass");
+        fs::write(&temp_ass, b"stub").expect("write temp");
+        let finalized_both =
+            finalize_translate_request(&res_both, &temp_ass, SubtitleFormat::Ass).expect("stage 2");
+        assert_eq!(finalized_both.input_path, temp_ass);
+        assert_eq!(
+            finalized_both.checkpoint_path,
+            dir.path().join("My.Movie.mkv.zh-cn.locosub.jsonl")
+        );
+        assert_eq!(
+            finalized_both.output_targets,
+            OutputTargets::Both {
+                replace: dir.path().join("My.Movie.zh-cn.ass"),
+                bilingual: dir.path().join("My.Movie.zh-cn.bi.ass"),
+                config: BilingualConfig::default(),
+            }
+        );
+
+        // Stage-2 rejects -o <video> even if bypassed or aliased, and -o <temp>.
+        let mut out_temp = base_translate(movie, "zh-CN");
+        out_temp.output = Some(temp_ass.clone());
+        let res_out_temp =
+            resolve_translate(out_temp, &FileConfig::default(), no_env).expect("stage 1");
+        assert!(matches!(
+            finalize_translate_request(&res_out_temp, &temp_ass, SubtitleFormat::Ass),
+            Err(ConfigError::PathCollision { ref kind, .. }) if kind == "output == input"
+        ));
     }
 }

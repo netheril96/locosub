@@ -8,13 +8,15 @@ use tracing_subscriber::EnvFilter;
 
 use locosub::checkpoint::ExportCheckpointData;
 use locosub::cli::{Cli, Command};
-use locosub::config::{
-    default_config_path, finalize_export_request, finalize_translate_request, load_file_config,
-};
-use locosub::domain::{InputKind, MAX_INPUT_FILE_BYTES, Sha256Hex};
-use locosub::error::{DomainError, LocoSubError, SubtitleError};
+use locosub::config::{default_config_path, finalize_export_request, load_file_config};
+use locosub::domain::{MAX_INPUT_FILE_BYTES, Sha256Hex};
+use locosub::error::LocoSubError;
 use locosub::llm::{LlmClient as _, OpenAiClient, StreamEvent};
-use locosub::pipeline::{ProgressObserver, Runner, export_from_checkpoint};
+use locosub::media::FfmpegExtractor;
+use locosub::pipeline::{
+    ProgressObserver, Runner, export_from_checkpoint, prepare_export_input,
+    prepare_translate_request,
+};
 use locosub::subtitle::read_bounded_bytes;
 
 struct IndicatifObserver {
@@ -166,20 +168,9 @@ async fn run() -> Result<(), LocoSubError> {
     match cli.command {
         Command::Translate(args) => {
             let resolved = args.resolve(&file_config, |key| std::env::var(key).ok())?;
-            let format = match resolved.input_kind {
-                InputKind::Subtitle(fmt) => fmt,
-                InputKind::VideoContainer => {
-                    return Err(SubtitleError::from(DomainError::UnsupportedExtension {
-                        ext: resolved
-                            .input_path
-                            .extension()
-                            .map(|e| e.to_string_lossy().into_owned()),
-                    })
-                    .into());
-                }
-            };
-            let translate_req =
-                finalize_translate_request(&resolved, &resolved.input_path, format)?;
+            let extractor = FfmpegExtractor::new();
+            let (translate_req, _extracted) =
+                prepare_translate_request(&resolved, &extractor, &cancel).await?;
             let client = OpenAiClient::new(resolved.client_config)?;
             let mut runner = Runner::new(client, IndicatifObserver::new());
             let result = runner.translate(&translate_req, cancel).await;
@@ -203,23 +194,17 @@ async fn run() -> Result<(), LocoSubError> {
         }
         Command::Export(args) => {
             let resolved = args.resolve(&file_config)?;
-            let format = match resolved.input_kind {
-                InputKind::Subtitle(fmt) => fmt,
-                InputKind::VideoContainer => {
-                    return Err(SubtitleError::from(DomainError::UnsupportedExtension {
-                        ext: resolved
-                            .input_path
-                            .extension()
-                            .map(|e| e.to_string_lossy().into_owned()),
-                    })
-                    .into());
-                }
-            };
-            let bytes = read_bounded_bytes(&resolved.input_path, MAX_INPUT_FILE_BYTES)?;
+            let extractor = FfmpegExtractor::new();
+            let prepared = prepare_export_input(&resolved, &extractor, &cancel).await?;
+            let bytes = read_bounded_bytes(&prepared.subtitle_path, MAX_INPUT_FILE_BYTES)?;
             let input_sha256 = Sha256Hex::sha256_bytes(&bytes);
             let cp_data = ExportCheckpointData::load(&resolved.checkpoint_path, &input_sha256)?;
-            let export_req =
-                finalize_export_request(&resolved, &resolved.input_path, format, &cp_data.target)?;
+            let export_req = finalize_export_request(
+                &resolved,
+                &prepared.subtitle_path,
+                prepared.format,
+                &cp_data.target,
+            )?;
 
             let mut observer = IndicatifObserver::new();
             let result = export_from_checkpoint(&export_req, &mut observer);

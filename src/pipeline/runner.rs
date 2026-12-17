@@ -1,18 +1,21 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
 use crate::checkpoint::{ExportCheckpointData, JsonlCheckpoint, RunFingerprint, write_atomic};
+use crate::config::{ResolvedExport, ResolvedTranslate, finalize_translate_request};
 use crate::domain::{
-    BilingualConfig, CueIndex, ExtraBody, MAX_INPUT_FILE_BYTES, MaxTokens, ModelId, OutputMode,
-    Sha256Hex, SkipStyles, SourceLang, SubtitleFormat, TargetLang, Temperature, ThinkingMode,
+    BilingualConfig, CueIndex, ExtraBody, InputKind, MAX_INPUT_FILE_BYTES, MaxTokens, ModelId,
+    OutputMode, Sha256Hex, SkipStyles, SourceLang, SubtitleFormat, TargetLang, Temperature,
+    ThinkingMode,
 };
 use crate::error::{LlmError, PipelineError, SubtitleError};
 use crate::llm::parse::{self, SalvageResult};
 use crate::llm::{CompletionRequest, CompletionResponse, LlmClient};
+use crate::media::{ExtractedSubtitle, SubtitleExtractor};
 use crate::pipeline::ProgressObserver;
 use crate::pipeline::chunker::{self, ChunkConfig};
 use crate::pipeline::prompt::{self, PromptConfig};
@@ -134,6 +137,69 @@ pub struct ExportSummary {
     pub target: TargetLang,
     pub encoding: String,
     pub output_paths: Vec<PathBuf>,
+}
+
+/// Prepared subtitle input for `locosub export`, holding any extracted temporary file alive.
+#[derive(Debug)]
+pub struct PreparedExportInput {
+    pub subtitle_path: PathBuf,
+    pub format: SubtitleFormat,
+    pub extracted: Option<ExtractedSubtitle>,
+}
+
+async fn prepare_effective_subtitle(
+    input_path: &Path,
+    input_kind: InputKind,
+    extractor: &impl SubtitleExtractor,
+    cancel: &CancellationToken,
+) -> Result<(PathBuf, SubtitleFormat, Option<ExtractedSubtitle>), PipelineError> {
+    match input_kind {
+        InputKind::Subtitle(fmt) => Ok((input_path.to_path_buf(), fmt, None)),
+        InputKind::VideoContainer => {
+            let extracted = extractor.extract_first_subtitle(input_path, cancel).await?;
+            let subtitle_path = extracted.path().to_path_buf();
+            let format = extracted.format;
+            Ok((subtitle_path, format, Some(extracted)))
+        }
+    }
+}
+
+/// Prepares a [`TranslateRequest`] from Stage-1 `resolved` config, extracting the first
+/// subtitle stream via `extractor` when `resolved.input_kind` is a video container.
+///
+/// # Errors
+/// Returns [`PipelineError`] if media extraction fails, is cancelled, or Stage-2 output
+/// finalization detects a collision or missing parent directory.
+pub async fn prepare_translate_request(
+    resolved: &ResolvedTranslate,
+    extractor: &impl SubtitleExtractor,
+    cancel: &CancellationToken,
+) -> Result<(TranslateRequest, Option<ExtractedSubtitle>), PipelineError> {
+    let (effective_path, format, extracted) =
+        prepare_effective_subtitle(&resolved.input_path, resolved.input_kind, extractor, cancel)
+            .await?;
+    let req = finalize_translate_request(resolved, &effective_path, format)?;
+    Ok((req, extracted))
+}
+
+/// Prepares subtitle input path and format for `locosub export`, extracting the first
+/// subtitle stream via `extractor` when `resolved.input_kind` is a video container.
+///
+/// # Errors
+/// Returns [`PipelineError`] if media extraction fails or is cancelled.
+pub async fn prepare_export_input(
+    resolved: &ResolvedExport,
+    extractor: &impl SubtitleExtractor,
+    cancel: &CancellationToken,
+) -> Result<PreparedExportInput, PipelineError> {
+    let (subtitle_path, format, extracted) =
+        prepare_effective_subtitle(&resolved.input_path, resolved.input_kind, extractor, cancel)
+            .await?;
+    Ok(PreparedExportInput {
+        subtitle_path,
+        format,
+        extracted,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -1712,5 +1778,194 @@ World
         let out = std::fs::read_to_string(&out_path).expect("read out");
         assert!(out.contains("Uno"));
         assert!(out.contains("Dos"));
+    }
+
+    struct FakeExtractor {
+        calls: std::sync::atomic::AtomicUsize,
+        outcome: Mutex<Option<Result<ExtractedSubtitle, crate::error::MediaError>>>,
+    }
+
+    impl FakeExtractor {
+        fn with_result(res: Result<ExtractedSubtitle, crate::error::MediaError>) -> Self {
+            Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                outcome: Mutex::new(Some(res)),
+            }
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl SubtitleExtractor for FakeExtractor {
+        fn extract_first_subtitle(
+            &self,
+            _video_path: &Path,
+            _cancel: &CancellationToken,
+        ) -> impl std::future::Future<Output = Result<ExtractedSubtitle, crate::error::MediaError>> + Send
+        {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let res = self
+                .outcome
+                .lock()
+                .expect("lock")
+                .take()
+                .expect("fake extractor called unexpectedly more than once");
+            std::future::ready(res)
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_translate_request_wires_subtitle_vs_video_extractor() {
+        use crate::config::{FileConfig, OutputModeChoice, TranslateOverrides, resolve_translate};
+        use crate::error::MediaError;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Subtitle input skips extractor (0 calls).
+        let srt_path = dir.path().join("ep01.srt");
+        std::fs::write(&srt_path, "1\n00:00:01,000 --> 00:00:02,000\nHi\n").expect("write");
+        let resolved_srt = resolve_translate(
+            TranslateOverrides {
+                input_path: srt_path.clone(),
+                target: Some("Spanish".to_owned()),
+                ..TranslateOverrides::default()
+            },
+            &FileConfig::default(),
+            |_| None,
+        )
+        .expect("resolve srt");
+        let unused_extractor = FakeExtractor::with_result(Err(MediaError::Cancelled));
+        let (req_srt, ext_srt) =
+            prepare_translate_request(&resolved_srt, &unused_extractor, &CancellationToken::new())
+                .await
+                .expect("prepare srt");
+        assert_eq!(unused_extractor.call_count(), 0);
+        assert!(ext_srt.is_none());
+        assert_eq!(req_srt.input_path, srt_path);
+
+        // 2. Video input calls extractor once, derives <video_stem>.<target>.<sub_ext>,
+        //    sets req.input_path to temp file, keeps video checkpoint path, and cleans up on drop.
+        let video_path = dir.path().join("My.Movie.mkv");
+        std::fs::write(&video_path, b"video").expect("write");
+        let temp_file = tempfile::Builder::new()
+            .prefix(".locosub-extract-")
+            .suffix(".ass")
+            .tempfile_in(dir.path())
+            .expect("tempfile")
+            .into_temp_path();
+        let temp_path_buf = temp_file.to_path_buf();
+        std::fs::write(&temp_path_buf, "[Script Info]\n").expect("write temp");
+
+        let resolved_video = resolve_translate(
+            TranslateOverrides {
+                input_path: video_path,
+                target: Some("zh-CN".to_owned()),
+                output_mode: Some(OutputModeChoice::Both),
+                ..TranslateOverrides::default()
+            },
+            &FileConfig::default(),
+            |_| None,
+        )
+        .expect("resolve video");
+        let video_extractor =
+            FakeExtractor::with_result(Ok(ExtractedSubtitle::new(SubtitleFormat::Ass, temp_file)));
+        let (req_video, ext_video) =
+            prepare_translate_request(&resolved_video, &video_extractor, &CancellationToken::new())
+                .await
+                .expect("prepare video");
+        assert_eq!(video_extractor.call_count(), 1);
+        assert!(ext_video.is_some());
+        assert_eq!(req_video.input_path, temp_path_buf);
+        assert_eq!(
+            req_video.checkpoint_path,
+            dir.path().join("My.Movie.mkv.zh-cn.locosub.jsonl")
+        );
+        assert_eq!(
+            req_video.output_targets,
+            OutputTargets::Both {
+                replace: dir.path().join("My.Movie.zh-cn.ass"),
+                bilingual: dir.path().join("My.Movie.zh-cn.bi.ass"),
+                config: BilingualConfig::default(),
+            }
+        );
+        assert!(temp_path_buf.exists());
+        drop(ext_video);
+        assert!(!temp_path_buf.exists());
+    }
+
+    #[tokio::test]
+    async fn prepare_export_input_wires_subtitle_vs_video_extractor() {
+        use crate::config::{ExportOverrides, FileConfig, resolve_export};
+        use crate::error::MediaError;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let srt_path = dir.path().join("ep01.srt");
+        std::fs::write(&srt_path, "1\n00:00:01,000 --> 00:00:02,000\nHi\n").expect("write");
+
+        let unused_extractor = FakeExtractor::with_result(Err(MediaError::Cancelled));
+        let resolved_exp_sub = resolve_export(
+            ExportOverrides {
+                input_path: srt_path.clone(),
+                target: Some("es".to_owned()),
+                ..ExportOverrides::default()
+            },
+            &FileConfig::default(),
+        )
+        .expect("resolve export sub");
+        let prep_sub = prepare_export_input(
+            &resolved_exp_sub,
+            &unused_extractor,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("prepare export sub");
+        assert_eq!(unused_extractor.call_count(), 0);
+        assert!(prep_sub.extracted.is_none());
+        assert_eq!(prep_sub.subtitle_path, srt_path);
+        assert_eq!(prep_sub.format, SubtitleFormat::Srt);
+
+        let video_path = dir.path().join("My.Movie.mkv");
+        std::fs::write(&video_path, b"video").expect("write");
+        let exp_temp = tempfile::Builder::new()
+            .prefix(".locosub-extract-")
+            .suffix(".ssa")
+            .tempfile_in(dir.path())
+            .expect("tempfile")
+            .into_temp_path();
+        let exp_temp_buf = exp_temp.to_path_buf();
+        let resolved_exp_vid = resolve_export(
+            ExportOverrides {
+                input_path: video_path.clone(),
+                target: Some("es".to_owned()),
+                ..ExportOverrides::default()
+            },
+            &FileConfig::default(),
+        )
+        .expect("resolve export vid");
+        let exp_extractor =
+            FakeExtractor::with_result(Ok(ExtractedSubtitle::new(SubtitleFormat::Ssa, exp_temp)));
+        let prep_vid =
+            prepare_export_input(&resolved_exp_vid, &exp_extractor, &CancellationToken::new())
+                .await
+                .expect("prepare export vid");
+        assert_eq!(exp_extractor.call_count(), 1);
+        assert_eq!(prep_vid.subtitle_path, exp_temp_buf);
+        assert_eq!(prep_vid.format, SubtitleFormat::Ssa);
+        assert!(exp_temp_buf.exists());
+        drop(prep_vid);
+        assert!(!exp_temp_buf.exists());
+
+        let err_extractor =
+            FakeExtractor::with_result(Err(MediaError::NoSubtitleStream(video_path)));
+        let err =
+            prepare_export_input(&resolved_exp_vid, &err_extractor, &CancellationToken::new())
+                .await
+                .expect_err("media error propagates");
+        assert!(matches!(
+            err,
+            PipelineError::Media(MediaError::NoSubtitleStream(_))
+        ));
     }
 }

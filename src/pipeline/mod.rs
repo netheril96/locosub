@@ -3,8 +3,8 @@ pub mod prompt;
 pub mod runner;
 
 pub use runner::{
-    ExportRequest, ExportSummary, OutputTargets, Runner, TranslateRequest, TranslateSummary,
-    export_from_checkpoint,
+    ExportRequest, ExportSummary, OutputTargets, PreparedExportInput, Runner, TranslateRequest,
+    TranslateSummary, export_from_checkpoint, prepare_export_input, prepare_translate_request,
 };
 
 use crate::llm::StreamEvent;
