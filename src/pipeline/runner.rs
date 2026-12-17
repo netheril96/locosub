@@ -9,8 +9,8 @@ use crate::checkpoint::{ExportCheckpointData, JsonlCheckpoint, RunFingerprint, w
 use crate::config::{ResolvedExport, ResolvedTranslate, finalize_translate_request};
 use crate::domain::{
     BilingualConfig, CueIndex, ExtraBody, InputKind, MAX_INPUT_FILE_BYTES, MaxTokens, ModelId,
-    OutputMode, Sha256Hex, SkipStyles, SourceLang, SubtitleFormat, TargetLang, Temperature,
-    ThinkingMode,
+    OutputMode, RetryGuidance, Sha256Hex, SkipStyles, SourceLang, SubtitleFormat, TargetLang,
+    Temperature, ThinkingMode,
 };
 use crate::error::{LlmError, PipelineError, SubtitleError};
 use crate::llm::parse::{self, SalvageResult};
@@ -95,6 +95,7 @@ pub struct TranslateRequest {
     pub checkpoint_path: PathBuf,
     pub no_resume: bool,
     pub keep_checkpoint: bool,
+    pub retry_guidance: RetryGuidance,
     pub output_targets: OutputTargets,
     pub model: Option<ModelId>,
     pub target: TargetLang,
@@ -998,6 +999,7 @@ mod tests {
             checkpoint_path: dir.join("run.locosub.jsonl"),
             no_resume: false,
             keep_checkpoint: false,
+            retry_guidance: RetryGuidance::default(),
             output_targets,
             model: Some(ModelId::new("local-model").expect("model")),
             target: TargetLang::new("Spanish").expect("target"),

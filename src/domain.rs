@@ -30,6 +30,7 @@ pub const DEFAULT_THINKING: ThinkingMode = ThinkingMode::Default;
 pub const DEFAULT_OUTPUT_MODE: OutputMode = OutputMode::Replace;
 pub const DEFAULT_BILINGUAL_ORDER: BilingualOrder = BilingualOrder::TranslatedFirst;
 pub const DEFAULT_BILINGUAL_LINE_BREAKS: BilingualLineBreaks = BilingualLineBreaks::Flatten;
+pub const DEFAULT_RETRY_GUIDANCE: RetryGuidance = RetryGuidance::Enabled;
 
 pub const MAX_INPUT_FILE_BYTES: u64 = 50 * 1024 * 1024;
 pub const MAX_CONTEXT_FILE_BYTES: u64 = 1024 * 1024;
@@ -805,6 +806,19 @@ impl Default for ThinkingMode {
     }
 }
 
+/// Controls whether corrective `### GUIDANCE` hints are appended on retry, salvage, or bisection prompts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RetryGuidance {
+    Enabled,
+    Disabled,
+}
+
+impl Default for RetryGuidance {
+    fn default() -> Self {
+        DEFAULT_RETRY_GUIDANCE
+    }
+}
+
 /// Validated JSON object merged into completion requests; forbids protocol-owned keys.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 #[serde(transparent)]
@@ -1322,5 +1336,11 @@ mod tests {
             Sha256Hex::from_str("abcd"),
             Err(DomainError::InvalidSha256Hex(_))
         ));
+    }
+
+    #[test]
+    fn retry_guidance_defaults_to_enabled() {
+        assert_eq!(DEFAULT_RETRY_GUIDANCE, RetryGuidance::Enabled);
+        assert_eq!(RetryGuidance::default(), RetryGuidance::Enabled);
     }
 }

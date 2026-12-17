@@ -10,8 +10,8 @@ use crate::domain::{
     BatchSize, BilingualConfig, BilingualLineBreaks, BilingualOrder, DEFAULT_BATCH_SIZE,
     DEFAULT_GAP_MS, DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_LOOKAHEAD, DEFAULT_PREV_CONTEXT, DurationMs,
     ExtraBody, IdleTimeout, InputKind, MAX_CONFIG_FILE_BYTES, MAX_CONTEXT_FILE_BYTES, MaxTokens,
-    ModelId, OutputMode, Preset, SkipStyles, SourceLang, SubtitleFormat, TargetLang, Temperature,
-    ThinkingMode,
+    ModelId, OutputMode, Preset, RetryGuidance, SkipStyles, SourceLang, SubtitleFormat, TargetLang,
+    Temperature, ThinkingMode,
 };
 use crate::error::ConfigError;
 use crate::llm::OpenAiClientConfig;
@@ -74,6 +74,7 @@ pub struct FileConfig {
     #[serde(default, deserialize_with = "deserialize_skip_styles")]
     pub skip_styles: Option<SkipStyles>,
     pub keep_checkpoint: Option<bool>,
+    pub guidance: Option<bool>,
 }
 
 fn deserialize_skip_styles<'de, D>(deserializer: D) -> Result<Option<SkipStyles>, D::Error>
@@ -223,6 +224,7 @@ pub struct TranslateOverrides {
     pub checkpoint: Option<PathBuf>,
     pub no_resume: bool,
     pub keep_checkpoint: Option<bool>,
+    pub retry_guidance: Option<RetryGuidance>,
 }
 
 /// CLI overrides for `locosub export`.
@@ -267,6 +269,7 @@ pub struct ResolvedTranslate {
     pub checkpoint_path: PathBuf,
     pub no_resume: bool,
     pub keep_checkpoint: bool,
+    pub retry_guidance: RetryGuidance,
     pub output_plan: OutputPlan,
     pub model: Option<ModelId>,
     pub target: TargetLang,
@@ -324,6 +327,8 @@ pub fn resolve_translate(
     )?;
 
     let llm_params = resolve_llm_params(&overrides, file_config)?;
+    let (chunk_config, prev_context_count, lookahead_count) =
+        resolve_chunk_and_context(&overrides, file_config)?;
 
     let target = match overrides.target {
         Some(raw) => TargetLang::new(raw)?,
@@ -346,27 +351,6 @@ pub fn resolve_translate(
     };
 
     let user_context = resolve_user_context(overrides.context, overrides.context_file)?;
-
-    let batch_size = match overrides.batch_size {
-        Some(val) => BatchSize::new(val)?,
-        None => file_config
-            .batch_size
-            .unwrap_or(BatchSize::new(DEFAULT_BATCH_SIZE)?),
-    };
-    let prev_context_count = overrides
-        .prev_context
-        .or(file_config.prev_context)
-        .unwrap_or(DEFAULT_PREV_CONTEXT);
-    let lookahead_count = overrides
-        .lookahead
-        .or(file_config.lookahead)
-        .unwrap_or(DEFAULT_LOOKAHEAD);
-    let gap_ms = DurationMs::new(
-        overrides
-            .gap_ms
-            .or(file_config.gap_ms)
-            .unwrap_or(DEFAULT_GAP_MS),
-    );
 
     let skip_styles = match overrides.skip_styles {
         Some(names) => SkipStyles::from_names(names),
@@ -396,6 +380,8 @@ pub fn resolve_translate(
         .or(file_config.keep_checkpoint)
         .unwrap_or(false);
 
+    let retry_guidance = resolve_retry_guidance(overrides.retry_guidance, file_config);
+
     Ok(ResolvedTranslate {
         client_config,
         input_path: overrides.input_path,
@@ -404,13 +390,14 @@ pub fn resolve_translate(
         checkpoint_path,
         no_resume: overrides.no_resume,
         keep_checkpoint,
+        retry_guidance,
         output_plan,
         model,
         target,
         source,
         user_context,
         skip_styles,
-        chunk_config: ChunkConfig { batch_size, gap_ms },
+        chunk_config,
         prev_context_count,
         lookahead_count,
         thinking_mode: llm_params.thinking_mode,
@@ -419,6 +406,54 @@ pub fn resolve_translate(
         extra_body: llm_params.extra_body,
         transport_retry_backoff: DEFAULT_TRANSPORT_RETRY_BACKOFF,
     })
+}
+
+fn resolve_chunk_and_context(
+    overrides: &TranslateOverrides,
+    file_config: &FileConfig,
+) -> Result<(ChunkConfig, usize, usize), ConfigError> {
+    let batch_size = match overrides.batch_size {
+        Some(val) => BatchSize::new(val)?,
+        None => file_config
+            .batch_size
+            .unwrap_or(BatchSize::new(DEFAULT_BATCH_SIZE)?),
+    };
+    let prev_context_count = overrides
+        .prev_context
+        .or(file_config.prev_context)
+        .unwrap_or(DEFAULT_PREV_CONTEXT);
+    let lookahead_count = overrides
+        .lookahead
+        .or(file_config.lookahead)
+        .unwrap_or(DEFAULT_LOOKAHEAD);
+    let gap_ms = DurationMs::new(
+        overrides
+            .gap_ms
+            .or(file_config.gap_ms)
+            .unwrap_or(DEFAULT_GAP_MS),
+    );
+    Ok((
+        ChunkConfig { batch_size, gap_ms },
+        prev_context_count,
+        lookahead_count,
+    ))
+}
+
+fn resolve_retry_guidance(
+    cli_override: Option<RetryGuidance>,
+    file_config: &FileConfig,
+) -> RetryGuidance {
+    cli_override
+        .or_else(|| {
+            file_config.guidance.map(|enabled| {
+                if enabled {
+                    RetryGuidance::Enabled
+                } else {
+                    RetryGuidance::Disabled
+                }
+            })
+        })
+        .unwrap_or_default()
 }
 
 /// Completes a [`ResolvedTranslate`] into a [`TranslateRequest`] once the effective subtitle
@@ -447,6 +482,7 @@ pub fn finalize_translate_request(
         checkpoint_path: resolved.checkpoint_path.clone(),
         no_resume: resolved.no_resume,
         keep_checkpoint: resolved.keep_checkpoint,
+        retry_guidance: resolved.retry_guidance,
         output_targets,
         model: resolved.model.clone(),
         target: resolved.target.clone(),
@@ -1084,6 +1120,8 @@ mod tests {
             OutputTargets::Replace(dir.path().join("ep01.spanish.srt"))
         );
         assert!(!request.keep_checkpoint);
+        assert_eq!(resolved.retry_guidance, RetryGuidance::Enabled);
+        assert_eq!(request.retry_guidance, RetryGuidance::Enabled);
     }
 
     fn load_sample_file_config(dir: &Path) -> FileConfig {
@@ -1957,5 +1995,76 @@ keep_checkpoint = true
             finalize_translate_request(&res_out_temp, &temp_ass, SubtitleFormat::Ass),
             Err(ConfigError::PathCollision { ref kind, .. }) if kind == "output == input"
         ));
+    }
+
+    #[test]
+    fn retry_guidance_config_precedence_validation_and_shared_subcommands() {
+        let dir = TempDir::new().expect("temp dir");
+        let input = dir.path().join("ep01.srt");
+        fs::write(&input, "1\n00:00:01,000 --> 00:00:02,000\nHi\n").expect("write input");
+
+        // `guidance = false` in config.toml disables retry guidance by default.
+        let false_cfg_path = dir.path().join("guidance-false.toml");
+        fs::write(&false_cfg_path, "guidance = false\n").expect("write false config");
+        let false_cfg =
+            load_file_config(Some(&false_cfg_path), None).expect("parse guidance=false");
+        assert_eq!(false_cfg.guidance, Some(false));
+
+        let resolved_false =
+            resolve_translate(base_translate(input.clone(), "Spanish"), &false_cfg, no_env)
+                .expect("resolve guidance=false");
+        assert_eq!(resolved_false.retry_guidance, RetryGuidance::Disabled);
+        let req_false = finalize_subtitle_translate(&resolved_false).expect("finalize");
+        assert_eq!(req_false.retry_guidance, RetryGuidance::Disabled);
+
+        // CLI `--no-guidance` (`Some(RetryGuidance::Disabled)`) overrides `guidance = true`.
+        let true_cfg_path = dir.path().join("guidance-true.toml");
+        fs::write(&true_cfg_path, "guidance = true\n").expect("write true config");
+        let true_cfg = load_file_config(Some(&true_cfg_path), None).expect("parse guidance=true");
+        assert_eq!(true_cfg.guidance, Some(true));
+
+        let resolved_true =
+            resolve_translate(base_translate(input.clone(), "Spanish"), &true_cfg, no_env)
+                .expect("resolve guidance=true");
+        assert_eq!(resolved_true.retry_guidance, RetryGuidance::Enabled);
+
+        let mut cli_disabled = base_translate(input.clone(), "Spanish");
+        cli_disabled.retry_guidance = Some(RetryGuidance::Disabled);
+        let resolved_cli_override =
+            resolve_translate(cli_disabled, &true_cfg, no_env).expect("cli overrides config");
+        assert_eq!(
+            resolved_cli_override.retry_guidance,
+            RetryGuidance::Disabled
+        );
+        let req_cli_override =
+            finalize_subtitle_translate(&resolved_cli_override).expect("finalize");
+        assert_eq!(req_cli_override.retry_guidance, RetryGuidance::Disabled);
+
+        // Non-boolean `guidance` fails fast with ConfigError::ParseToml.
+        let bad_cfg_path = dir.path().join("guidance-bad.toml");
+        fs::write(&bad_cfg_path, "guidance = \"off\"\n").expect("write bad config");
+        assert!(matches!(
+            load_file_config(Some(&bad_cfg_path), None),
+            Err(ConfigError::ParseToml { .. })
+        ));
+
+        // Shared `FileConfig` with `guidance = false` is accepted and ignored by `export` and `models`.
+        let resolved_export = resolve_export(
+            ExportOverrides {
+                input_path: input,
+                target: Some("Spanish".to_owned()),
+                ..ExportOverrides::default()
+            },
+            &false_cfg,
+        )
+        .expect("export ignores guidance=false");
+        assert_eq!(
+            resolved_export.input_kind,
+            InputKind::Subtitle(SubtitleFormat::Srt)
+        );
+
+        let resolved_models = resolve_models(&ModelsOverrides::default(), &false_cfg, no_env)
+            .expect("models ignores guidance=false");
+        assert_eq!(resolved_models.client_config.preset, Preset::Strata);
     }
 }

@@ -7,7 +7,7 @@ use crate::config::{
     ResolvedModels, ResolvedTranslate, TranslateOverrides, resolve_export, resolve_models,
     resolve_translate,
 };
-use crate::domain::{BilingualLineBreaks, BilingualOrder, ThinkingMode};
+use crate::domain::{BilingualLineBreaks, BilingualOrder, RetryGuidance, ThinkingMode};
 use crate::error::ConfigError;
 
 /// Command-line interface for `locosub`.
@@ -266,6 +266,10 @@ pub struct TranslateArgs {
     /// Retain the JSONL checkpoint file after translation succeeds.
     #[arg(long)]
     pub keep_checkpoint: bool,
+
+    /// Disable corrective ### GUIDANCE hints on retry, salvage, or bisection attempts.
+    #[arg(long)]
+    pub no_guidance: bool,
 }
 
 impl TranslateArgs {
@@ -309,6 +313,7 @@ impl TranslateArgs {
                 checkpoint: self.checkpoint.clone(),
                 no_resume: self.no_resume,
                 keep_checkpoint: self.keep_checkpoint.then_some(true),
+                retry_guidance: self.no_guidance.then_some(RetryGuidance::Disabled),
             },
             file_config,
             env_get,
@@ -497,6 +502,7 @@ mod tests {
             "Sign",
             "--no-resume",
             "--keep-checkpoint",
+            "--no-guidance",
         ])
         .expect("valid translate args");
 
@@ -511,6 +517,7 @@ mod tests {
         );
         assert!(args.no_resume);
         assert!(args.keep_checkpoint);
+        assert!(args.no_guidance);
 
         let dir = TempDir::new().expect("temp dir");
         let mut args_in_dir = (*args).clone();
@@ -519,6 +526,7 @@ mod tests {
             .resolve(&FileConfig::default(), no_env)
             .expect("resolve");
         assert_eq!(resolved.client_config.preset, Preset::Ollama);
+        assert_eq!(resolved.retry_guidance, RetryGuidance::Disabled);
         let req = crate::config::finalize_translate_request(
             &resolved,
             &resolved.input_path,
@@ -526,8 +534,9 @@ mod tests {
         )
         .expect("finalize");
         assert_eq!(req.skip_styles.as_slice(), &["ed", "op", "sign"]);
+        assert_eq!(req.retry_guidance, RetryGuidance::Disabled);
 
-        // Verify default preset help text, --format removal, and --idle-timeout help text.
+        // Verify default preset help text, --format removal, --no-guidance, and --idle-timeout help text.
         let mut cmd = Cli::command();
         let translate_cmd = cmd
             .find_subcommand_mut("translate")
@@ -536,6 +545,7 @@ mod tests {
         assert!(help_text.contains("(default: strata)"));
         assert!(!help_text.contains("(default: lmstudio)"));
         assert!(!help_text.contains("--format"));
+        assert!(help_text.contains("--no-guidance"));
         assert!(help_text.contains("300"));
         assert!(help_text.contains("video"));
     }
@@ -586,6 +596,7 @@ mod tests {
             .resolve(&FileConfig::default(), no_env)
             .expect("resolve default preset");
         assert_eq!(resolved_default.client_config.preset, Preset::Strata);
+        assert_eq!(resolved_default.retry_guidance, RetryGuidance::Enabled);
 
         assert!(
             Cli::try_parse_from([
@@ -599,6 +610,11 @@ mod tests {
             ])
             .is_err()
         );
+        assert!(
+            Cli::try_parse_from(["locosub", "export", "ep01.srt", "-t", "es", "--no-guidance"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["locosub", "models", "--no-guidance"]).is_err());
     }
 
     #[test]
