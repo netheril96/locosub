@@ -14,10 +14,10 @@ use crate::error::DomainError;
 // Centralized defaults & bounded resource caps (single source of truth)
 // ---------------------------------------------------------------------------
 
-pub const DEFAULT_PRESET: Preset = Preset::LmStudio;
+pub const DEFAULT_PRESET: Preset = Preset::Strata;
 pub const DEFAULT_LMSTUDIO_URL: &str = "http://127.0.0.1:1234/v1/";
 pub const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434/v1/";
-pub const DEFAULT_STRATA_URL: &str = "http://127.0.0.1:8080/v1/";
+pub const DEFAULT_STRATA_URL: &str = "http://127.0.0.1:47831/v1/";
 
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_BATCH_SIZE: usize = 20;
@@ -1114,9 +1114,14 @@ mod tests {
             "https://api.example.com/v1/chat/completions"
         );
 
+        assert_eq!(Preset::default(), Preset::Strata);
         assert_eq!(Preset::LmStudio.base_url().as_str(), DEFAULT_LMSTUDIO_URL);
         assert_eq!(Preset::Ollama.base_url().as_str(), DEFAULT_OLLAMA_URL);
         assert_eq!(Preset::Strata.base_url().as_str(), DEFAULT_STRATA_URL);
+        assert_eq!(
+            Preset::Strata.base_url().as_str(),
+            "http://127.0.0.1:47831/v1/"
+        );
     }
 
     #[test]

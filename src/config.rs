@@ -25,10 +25,10 @@ pub const API_KEY_ENV_VAR: &str = "LOCOSUB_API_KEY";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PresetChoice {
-    #[default]
     #[serde(rename = "lmstudio")]
     LmStudio,
     Ollama,
+    #[default]
     Strata,
     Custom,
 }
@@ -885,7 +885,12 @@ mod tests {
         )
         .expect("defaults resolve");
 
-        assert_eq!(resolved.client_config.preset, Preset::LmStudio);
+        assert_eq!(PresetChoice::default(), PresetChoice::Strata);
+        assert_eq!(resolved.client_config.preset, Preset::Strata);
+        assert_eq!(
+            resolved.client_config.preset.base_url().as_str(),
+            "http://127.0.0.1:47831/v1/"
+        );
         assert_eq!(resolved.client_config.api_key, None);
         assert_eq!(
             resolved.client_config.idle_timeout.as_duration(),
@@ -1011,8 +1016,13 @@ keep_checkpoint = true
         );
 
         let csv_cfg_path = dir.path().join("csv.toml");
-        fs::write(&csv_cfg_path, "skip_styles = \"Signs, OP, signs\"\n").expect("write");
+        fs::write(
+            &csv_cfg_path,
+            "preset = \"lmstudio\"\nskip_styles = \"Signs, OP, signs\"\n",
+        )
+        .expect("write");
         let csv_cfg = load_file_config(Some(&csv_cfg_path), None).expect("parse csv skip_styles");
+        assert_eq!(csv_cfg.preset, Some(PresetChoice::LmStudio));
         assert_eq!(
             csv_cfg.skip_styles.as_ref().map(SkipStyles::as_slice),
             Some(&["op".to_owned(), "signs".to_owned()][..])
@@ -1061,6 +1071,19 @@ keep_checkpoint = true
                 .map(ApiKey::expose),
             Some("cfg-key")
         );
+
+        let resolved_cli_lm = resolve_translate(
+            TranslateOverrides {
+                input_path: input.clone(),
+                target: Some("German".to_owned()),
+                preset: Some(PresetChoice::LmStudio),
+                ..TranslateOverrides::default()
+            },
+            &file_cfg,
+            no_env,
+        )
+        .expect("cli lmstudio resolve");
+        assert_eq!(resolved_cli_lm.client_config.preset, Preset::LmStudio);
 
         let resolved_cli = resolve_translate(
             TranslateOverrides {

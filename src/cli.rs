@@ -167,7 +167,7 @@ pub struct TranslateArgs {
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
-    /// Local OpenAI-compatible server preset (default: lmstudio).
+    /// Local OpenAI-compatible server preset (default: strata).
     #[arg(long, value_enum)]
     pub preset: Option<CliPreset>,
 
@@ -387,7 +387,7 @@ impl ExportArgs {
 /// CLI arguments for `locosub models`.
 #[derive(Debug, Clone, Args)]
 pub struct ModelsArgs {
-    /// Local OpenAI-compatible server preset (default: lmstudio).
+    /// Local OpenAI-compatible server preset (default: strata).
     #[arg(long, value_enum)]
     pub preset: Option<CliPreset>,
 
@@ -524,14 +524,35 @@ mod tests {
             &["ed", "op", "sign"]
         );
 
-        // Verify --format was removed and --idle-timeout help text mentions required contract details.
+        // Verify default preset help text, --format removal, and --idle-timeout help text.
         let mut cmd = Cli::command();
         let translate_cmd = cmd
             .find_subcommand_mut("translate")
             .expect("translate subcommand");
         let help_text = translate_cmd.render_long_help().to_string();
+        assert!(help_text.contains("(default: strata)"));
+        assert!(!help_text.contains("(default: lmstudio)"));
         assert!(!help_text.contains("--format"));
         assert!(help_text.contains("300"));
+    }
+
+    #[test]
+    fn translate_defaults_to_strata_and_rejects_removed_format_flag() {
+        let dir = TempDir::new().expect("temp dir");
+
+        // Omitting --preset resolves to Preset::Strata by default.
+        let default_cli =
+            Cli::try_parse_from(["locosub", "translate", "ep01.ass", "-t", "Spanish"])
+                .expect("translate defaults parse");
+        let Command::Translate(default_args) = default_cli.command else {
+            panic!("expected translate subcommand");
+        };
+        let mut default_args_in_dir = (*default_args).clone();
+        default_args_in_dir.input = dir.path().join("ep01.ass");
+        let resolved_default = default_args_in_dir
+            .resolve(&FileConfig::default(), no_env)
+            .expect("resolve default preset");
+        assert_eq!(resolved_default.client_config.preset, Preset::Strata);
 
         assert!(
             Cli::try_parse_from([
@@ -603,6 +624,24 @@ mod tests {
 
     #[test]
     fn models_subcommand_and_cli_validation_errors() {
+        let mut cmd = Cli::command();
+        let models_cmd = cmd
+            .find_subcommand_mut("models")
+            .expect("models subcommand");
+        let models_help = models_cmd.render_long_help().to_string();
+        assert!(models_help.contains("(default: strata)"));
+        assert!(!models_help.contains("(default: lmstudio)"));
+
+        let default_models_cli =
+            Cli::try_parse_from(["locosub", "models"]).expect("default models cli");
+        let Command::Models(default_models_args) = default_models_cli.command else {
+            panic!("expected models");
+        };
+        let resolved_default_models = default_models_args
+            .resolve(&FileConfig::default(), no_env)
+            .expect("resolve default models");
+        assert_eq!(resolved_default_models.client_config.preset, Preset::Strata);
+
         let models_cli = Cli::try_parse_from([
             "locosub",
             "models",
