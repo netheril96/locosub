@@ -76,8 +76,8 @@ pub fn plan_batches<S: BuildHasher>(
 
 /// Splits any remaining untranslated ordinals inside `span` into ascending contiguous sub-spans.
 ///
-/// Used after partial batch salvage so each retry receives exact adjacent `[PREVIOUS]` and
-/// `[UPCOMING]` context windows without spanning over newly salvaged cues.
+/// Used after partial batch salvage so each retry receives exact adjacent `### PREVIOUS` and
+/// `### UPCOMING` context windows without spanning over newly salvaged cues.
 #[must_use]
 pub fn contiguous_subspans<S: BuildHasher>(
     span: Range<usize>,

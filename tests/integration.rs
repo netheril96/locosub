@@ -259,10 +259,10 @@ async fn handle_connection(
 
 fn extract_translate_cues(user_prompt: &str) -> Vec<(usize, String)> {
     let after_header = user_prompt
-        .split_once("[TRANSLATE]\n")
+        .split_once("### TRANSLATE\n")
         .map_or(user_prompt, |(_, rest)| rest);
     let section = after_header
-        .split_once("\n\n[UPCOMING]")
+        .split_once("\n\n### UPCOMING")
         .map_or(after_header, |(body, _)| body);
 
     section

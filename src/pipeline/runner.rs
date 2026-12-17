@@ -1349,8 +1349,8 @@ Cue six
         req.lookahead_count = 2;
 
         // First call drops #2 and #5; cues 1, 3, 4, 6 are valid and salvaged.
-        // Next call must request ONLY [2] with [1] in [PREVIOUS] and [3],[4] in [UPCOMING].
-        // Third call must request ONLY [5] with [3],[4] in [PREVIOUS] and [6] in [UPCOMING].
+        // Next call must request ONLY [2] with [1] in ### PREVIOUS and [3],[4] in ### UPCOMING.
+        // Third call must request ONLY [5] with [3],[4] in ### PREVIOUS and [6] in ### UPCOMING.
         let client = FakeLlmClient::with_responses([
             Ok(ok_completion(
                 r#"{"items":[{"i":1,"t":"Uno"},{"i":3,"t":"Tres"},{"i":4,"t":"Cuatro"},{"i":6,"t":"Seis"}]}"#,
@@ -1368,15 +1368,15 @@ Cue six
         assert_eq!(reqs.len(), 3);
 
         let second_user = user_message(&reqs[1]);
-        assert!(second_user.contains("[PREVIOUS]\n[1] Cue one => Uno"));
-        assert!(second_user.contains("[TRANSLATE]\n[2] Cue two\n"));
-        assert!(!second_user.contains("[TRANSLATE]\n[1]"));
-        assert!(second_user.contains("[UPCOMING]\n[3] Cue three\n[4] Cue four"));
+        assert!(second_user.contains("### PREVIOUS\n[1] Cue one => Uno"));
+        assert!(second_user.contains("### TRANSLATE\n[2] Cue two\n"));
+        assert!(!second_user.contains("### TRANSLATE\n[1]"));
+        assert!(second_user.contains("### UPCOMING\n[3] Cue three\n[4] Cue four"));
 
         let third_user = user_message(&reqs[2]);
-        assert!(third_user.contains("[PREVIOUS]\n[3] Cue three => Tres\n[4] Cue four => Cuatro"));
-        assert!(third_user.contains("[TRANSLATE]\n[5] Cue five\n"));
-        assert!(third_user.contains("[UPCOMING]\n[6] Cue six"));
+        assert!(third_user.contains("### PREVIOUS\n[3] Cue three => Tres\n[4] Cue four => Cuatro"));
+        assert!(third_user.contains("### TRANSLATE\n[5] Cue five\n"));
+        assert!(third_user.contains("### UPCOMING\n[6] Cue six"));
 
         let rendered = std::fs::read_to_string(&out_path).expect("read out");
         for word in ["Uno", "Dos", "Tres", "Cuatro", "Cinco", "Seis"] {
@@ -1442,14 +1442,14 @@ D
 
         let reqs = runner.client().recorded_requests();
         assert_eq!(reqs.len(), 8);
-        assert!(user_message(&reqs[0]).contains("[TRANSLATE]\n[1] A\n[2] B\n[3] C\n[4] D"));
-        assert!(user_message(&reqs[1]).contains("[TRANSLATE]\n[1] A\n[2] B"));
-        assert!(user_message(&reqs[2]).contains("[TRANSLATE]\n[1] A"));
-        assert!(user_message(&reqs[3]).contains("[TRANSLATE]\n[2] B"));
-        assert!(user_message(&reqs[4]).contains("[TRANSLATE]\n[3] C\n[4] D"));
-        assert!(user_message(&reqs[5]).contains("[TRANSLATE]\n[3] C"));
-        assert!(user_message(&reqs[6]).contains("[TRANSLATE]\n[4] D"));
-        assert!(user_message(&reqs[7]).contains("[TRANSLATE]\n[4] D"));
+        assert!(user_message(&reqs[0]).contains("### TRANSLATE\n[1] A\n[2] B\n[3] C\n[4] D"));
+        assert!(user_message(&reqs[1]).contains("### TRANSLATE\n[1] A\n[2] B"));
+        assert!(user_message(&reqs[2]).contains("### TRANSLATE\n[1] A"));
+        assert!(user_message(&reqs[3]).contains("### TRANSLATE\n[2] B"));
+        assert!(user_message(&reqs[4]).contains("### TRANSLATE\n[3] C\n[4] D"));
+        assert!(user_message(&reqs[5]).contains("### TRANSLATE\n[3] C"));
+        assert!(user_message(&reqs[6]).contains("### TRANSLATE\n[4] D"));
+        assert!(user_message(&reqs[7]).contains("### TRANSLATE\n[4] D"));
     }
 
     #[tokio::test]
@@ -1654,9 +1654,9 @@ Four
         let resumed_reqs = resume_runner.client().recorded_requests();
         assert_eq!(resumed_reqs.len(), 1);
         assert!(
-            user_message(&resumed_reqs[0]).contains("[PREVIOUS]\n[1] One => Uno\n[2] Two => Dos")
+            user_message(&resumed_reqs[0]).contains("### PREVIOUS\n[1] One => Uno\n[2] Two => Dos")
         );
-        assert!(user_message(&resumed_reqs[0]).contains("[TRANSLATE]\n[3] Three\n[4] Four"));
+        assert!(user_message(&resumed_reqs[0]).contains("### TRANSLATE\n[3] Three\n[4] Four"));
 
         let resumed_bytes = std::fs::read(&resumed_out).expect("read resumed");
         assert_eq!(resumed_bytes, baseline_bytes);
@@ -1789,9 +1789,9 @@ World
 
         let reqs = runner.client().recorded_requests();
         assert_eq!(reqs.len(), 5);
-        assert!(user_message(&reqs[3]).contains("[TRANSLATE]\n[1] One"));
-        assert!(!user_message(&reqs[3]).contains("[TRANSLATE]\n[1] One\n[2]"));
-        assert!(user_message(&reqs[4]).contains("[TRANSLATE]\n[2] Two"));
+        assert!(user_message(&reqs[3]).contains("### TRANSLATE\n[1] One"));
+        assert!(!user_message(&reqs[3]).contains("### TRANSLATE\n[1] One\n[2]"));
+        assert!(user_message(&reqs[4]).contains("### TRANSLATE\n[2] Two"));
 
         let out = std::fs::read_to_string(&out_path).expect("read out");
         assert!(out.contains("Uno"));

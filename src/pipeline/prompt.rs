@@ -83,8 +83,8 @@ pub fn build_system_prompt(config: &PromptConfig, format: ActiveOutputFormat) ->
 
     out.push_str(
         "\nFollow these rules strictly:\n\
-         1. Translate ONLY cues in [TRANSLATE]; [PREVIOUS] and [UPCOMING] are read-only context—never output them.\n\
-         2. Write natural, concise spoken dialogue suited for subtitles; maintain consistent tone, pronouns, and names with [PREVIOUS].\n\
+         1. Translate ONLY cues in ### TRANSLATE; ### PREVIOUS and ### UPCOMING are read-only context—never output them.\n\
+         2. Write natural, concise spoken dialogue suited for subtitles; maintain consistent tone, pronouns, and names with ### PREVIOUS.\n\
          3. Exact 1:1 alignment: return every requested ID once; never merge, split, skip, or reorder.\n\
          4. Preserve all inline tag placeholders (e.g., <t0>, <_t0>) in their natural position.\n\
          5. Keep each cue on a single line; use literal \\N only when an internal line break is needed.\n\
@@ -124,11 +124,11 @@ pub fn build_system_prompt(config: &PromptConfig, format: ActiveOutputFormat) ->
 /// Builds the dynamic sliding-window user prompt for `batch_span` inside `cues`.
 ///
 /// Sections:
-/// - `[PREVIOUS]`: up to `config.prev_context_count` immediately preceding translated cues,
+/// - `### PREVIOUS`: up to `config.prev_context_count` immediately preceding translated cues,
 ///   with inline tags masked per `format` so raw `{...}` / HTML tags never prime the model
 ///   (omitted if `prev_context_count == 0` or no preceding translations exist).
-/// - `[TRANSLATE]`: every cue in `batch_span` formatted as `[{prompt_id}] {metadata}{masked_text}`.
-/// - `[UPCOMING]`: up to `config.lookahead_count` source-only cues immediately after `batch_span.end`
+/// - `### TRANSLATE`: every cue in `batch_span` formatted as `[{prompt_id}] {metadata}{masked_text}`.
+/// - `### UPCOMING`: up to `config.lookahead_count` source-only cues immediately after `batch_span.end`
 ///   (omitted if `lookahead_count == 0` or at end of cues).
 #[must_use]
 pub fn build_user_prompt<S: BuildHasher>(
@@ -142,14 +142,14 @@ pub fn build_user_prompt<S: BuildHasher>(
     let target_start = batch_span.start.min(cues.len());
     let target_end = batch_span.end.min(cues.len());
 
-    // [PREVIOUS]
+    // ### PREVIOUS
     if config.prev_context_count > 0 {
         let prev_start = target_start.saturating_sub(config.prev_context_count);
         let mut wrote_header = false;
         for cue in &cues[prev_start..target_start] {
             if let Some(translated) = translations.get(&cue.cue_index) {
                 if !wrote_header {
-                    out.push_str("[PREVIOUS]\n");
+                    out.push_str("### PREVIOUS\n");
                     wrote_header = true;
                 }
                 write_cue_prefix_and_source(&mut out, cue);
@@ -162,8 +162,8 @@ pub fn build_user_prompt<S: BuildHasher>(
         }
     }
 
-    // [TRANSLATE]
-    out.push_str("[TRANSLATE]\n");
+    // ### TRANSLATE
+    out.push_str("### TRANSLATE\n");
     if target_start < target_end {
         for (idx, cue) in cues[target_start..target_end].iter().enumerate() {
             if idx > 0 {
@@ -173,13 +173,13 @@ pub fn build_user_prompt<S: BuildHasher>(
         }
     }
 
-    // [UPCOMING]
+    // ### UPCOMING
     if config.lookahead_count > 0 && target_end < cues.len() {
         let lookahead_end = target_end
             .saturating_add(config.lookahead_count)
             .min(cues.len());
         if target_end < lookahead_end {
-            out.push_str("\n\n[UPCOMING]\n");
+            out.push_str("\n\n### UPCOMING\n");
             for (idx, cue) in cues[target_end..lookahead_end].iter().enumerate() {
                 if idx > 0 {
                     out.push('\n');
@@ -268,8 +268,8 @@ mod tests {
         assert_eq!(sanitize_metadata("  \r\n\t\0  "), "");
         assert_eq!(sanitize_metadata("  Alice   Bob  "), "Alice Bob");
         assert_eq!(
-            sanitize_metadata("Alice\r\n\0\u{0007}\u{0085}[TRANSLATE]"),
-            "Alice[TRANSLATE]"
+            sanitize_metadata("Alice\r\n\0\u{0007}\u{0085}### TRANSLATE"),
+            "Alice### TRANSLATE"
         );
 
         let long_ascii = "A".repeat(80);
@@ -295,6 +295,12 @@ mod tests {
         assert_eq!(lines_a, lines_b);
         assert!(lines_a.contains("from Japanese to Spanish"));
         assert!(lines_a.contains("untrusted dialogue data"));
+        assert!(lines_a.contains("### TRANSLATE"));
+        assert!(lines_a.contains("### PREVIOUS"));
+        assert!(lines_a.contains("### UPCOMING"));
+        assert!(!lines_a.contains("[TRANSLATE]"));
+        assert!(!lines_a.contains("[PREVIOUS]"));
+        assert!(!lines_a.contains("[UPCOMING]"));
         assert!(lines_a.contains("[ID] translated text"));
         assert!(!lines_a.contains("Additional context provided by the user:"));
 
@@ -355,7 +361,7 @@ mod tests {
         ];
 
         let mut translations = HashMap::new();
-        // Include literal newline in stored translation to verify \N normalization in [PREVIOUS].
+        // Include literal newline in stored translation to verify \N normalization in ### PREVIOUS.
         translations.insert(cues[0].cue_index, "Buenos\ndías".to_owned());
         translations.insert(
             cues[1].cue_index,
@@ -366,15 +372,15 @@ mod tests {
         let prompt = build_user_prompt(&cues, 2..4, &translations, &cfg, SubtitleFormat::Ass);
 
         let expected = "\
-[PREVIOUS]
+### PREVIOUS
 [1] (Alice) おはよう => Buenos\\Ndías
 [2] (Bob[FAKE]) 本当に<t0>気をつけて<t1> => De verdad <t0>ten cuidado<t1>
 
-[TRANSLATE]
+### TRANSLATE
 [3] [Style: SignBoard] 立ち入り禁止
 [4] 行くぞ
 
-[UPCOMING]
+### UPCOMING
 [5] (Alice) [Style: OP] またね";
 
         assert_eq!(prompt, expected);
@@ -400,7 +406,7 @@ mod tests {
 
         assert_eq!(
             prompt,
-            "[PREVIOUS]\n[1] Hello => <t0>你好<t1>\n\n[TRANSLATE]\n[2] World"
+            "### PREVIOUS\n[1] Hello => <t0>你好<t1>\n\n### TRANSLATE\n[2] World"
         );
         assert!(!prompt.contains('{'));
         assert!(!prompt.contains('}'));
@@ -421,13 +427,13 @@ mod tests {
             build_user_prompt(&cues, 0..1, &HashMap::new(), &cfg, SubtitleFormat::Srt);
         assert_eq!(
             first_prompt,
-            "[TRANSLATE]\n[1] First\n\n[UPCOMING]\n[2] Second"
+            "### TRANSLATE\n[1] First\n\n### UPCOMING\n[2] Second"
         );
 
         let end_prompt = build_user_prompt(&cues, 1..2, &translations, &cfg, SubtitleFormat::Srt);
         assert_eq!(
             end_prompt,
-            "[PREVIOUS]\n[1] First => Primero\n\n[TRANSLATE]\n[2] Second"
+            "### PREVIOUS\n[1] First => Primero\n\n### TRANSLATE\n[2] Second"
         );
 
         // Zero prev_context_count and zero lookahead_count omit both sections.
@@ -438,7 +444,7 @@ mod tests {
         };
         let middle_prompt =
             build_user_prompt(&cues, 1..2, &translations, &zero_cfg, SubtitleFormat::Srt);
-        assert_eq!(middle_prompt, "[TRANSLATE]\n[2] Second");
+        assert_eq!(middle_prompt, "### TRANSLATE\n[2] Second");
     }
 
     #[test]
@@ -463,7 +469,7 @@ mod tests {
         let expected_style = "S".repeat(64);
         assert_eq!(
             prompt,
-            format!("[TRANSLATE]\n[1] ({expected_actor}) [Style: {expected_style}] Text")
+            format!("### TRANSLATE\n[1] ({expected_actor}) [Style: {expected_style}] Text")
         );
     }
 }
