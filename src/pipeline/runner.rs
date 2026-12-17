@@ -407,6 +407,7 @@ impl<C: LlmClient, O: ProgressObserver + Send> Runner<C, O> {
                 translations,
                 prompt_config,
                 format,
+                &[],
             );
             let completion_req = CompletionRequest {
                 model: model.clone(),

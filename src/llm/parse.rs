@@ -8,7 +8,26 @@ use crate::domain::{
 use crate::error::LlmError;
 use crate::llm::{CompletionResponse, FinishReason, StreamEvent};
 use crate::subtitle::TranslatableCue;
-use crate::subtitle::tags;
+use crate::subtitle::tags::{self, TagError};
+
+/// Typed, non-reflective corrective hint attached to retry, salvage, or bisection prompts.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum GuidanceHint {
+    LineFormat,
+    EmptyOrUnclosedThinking,
+    TruncatedThinking,
+    TruncatedOutput,
+    SizeExceeded,
+    StrictIdAlignment,
+    MissingCues,
+    PreservePlaceholders {
+        prompt_id: PromptId,
+        expected_tokens: Vec<String>,
+    },
+    NoInventedPlaceholders,
+    NoAssBraces,
+    VisibleTextAndControls,
+}
 
 /// Result of validating parsed LLM batch items against the requested cue slice.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +43,7 @@ pub struct CueValidationFailure {
     pub prompt_id: PromptId,
     pub cue_index: CueIndex,
     pub reason: String,
+    pub hint: GuidanceHint,
 }
 
 /// Partitioned validation outcome enabling partial salvage of valid cues.
@@ -454,6 +474,7 @@ pub fn validate_and_salvage(
                 prompt_id: cue.prompt_id,
                 cue_index: cue.cue_index,
                 reason: "missing from LLM response".to_owned(),
+                hint: GuidanceHint::MissingCues,
             });
             continue;
         };
@@ -467,6 +488,7 @@ pub fn validate_and_salvage(
                         prompt_id: cue.prompt_id,
                         cue_index: cue.cue_index,
                         reason: "translated cue is empty or contains no visible text".to_owned(),
+                        hint: GuidanceHint::VisibleTextAndControls,
                     });
                 } else {
                     valid.push(ValidatedCue {
@@ -477,11 +499,13 @@ pub fn validate_and_salvage(
                 }
             }
             Err(tag_err) => {
+                let hint = classify_tag_error_hint(&tag_err, cue);
                 failed_ids.push(cue.prompt_id);
                 failure_reasons.push(CueValidationFailure {
                     prompt_id: cue.prompt_id,
                     cue_index: cue.cue_index,
                     reason: tag_err.to_string(),
+                    hint,
                 });
             }
         }
@@ -492,6 +516,28 @@ pub fn validate_and_salvage(
         failed_ids,
         failure_reasons,
     })
+}
+
+fn classify_tag_error_hint(tag_err: &TagError, cue: &TranslatableCue) -> GuidanceHint {
+    match tag_err {
+        TagError::MissingPlaceholder { .. }
+        | TagError::DuplicatePlaceholder { .. }
+        | TagError::UnexpectedPlaceholder { .. } => {
+            if cue.masked.placeholders.is_empty() {
+                GuidanceHint::NoInventedPlaceholders
+            } else {
+                let expected_tokens = (0..cue.masked.placeholders.len())
+                    .map(|idx| cue.masked.placeholder_token(idx))
+                    .collect();
+                GuidanceHint::PreservePlaceholders {
+                    prompt_id: cue.prompt_id,
+                    expected_tokens,
+                }
+            }
+        }
+        TagError::InjectedBraces { .. } => GuidanceHint::NoAssBraces,
+        TagError::ControlCharacter { .. } => GuidanceHint::VisibleTextAndControls,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -945,6 +991,10 @@ mod tests {
                 .reason
                 .contains("control character")
         );
+        assert_eq!(
+            salvage.failure_reasons[0].hint,
+            GuidanceHint::VisibleTextAndControls
+        );
 
         // Raw newline passed into validate_and_salvage is normalized to `\N` for ASS.
         let raw_newline_salvage = validate_and_salvage(
@@ -1042,6 +1092,69 @@ mod tests {
             vec![c2.prompt_id, c3.prompt_id, c4.prompt_id, c5.prompt_id]
         );
         assert_eq!(salvage.failure_reasons.len(), 4);
+        assert_eq!(salvage.failure_reasons[0].hint, GuidanceHint::MissingCues);
+        assert_eq!(
+            salvage.failure_reasons[1].hint,
+            GuidanceHint::VisibleTextAndControls
+        );
+        assert_eq!(
+            salvage.failure_reasons[2].hint,
+            GuidanceHint::PreservePlaceholders {
+                prompt_id: c4.prompt_id,
+                expected_tokens: vec!["<t0>".to_owned(), "<t1>".to_owned()],
+            }
+        );
+        assert_eq!(salvage.failure_reasons[3].hint, GuidanceHint::NoAssBraces);
+    }
+
+    #[test]
+    fn cue_validation_failure_hints_cover_placeholders_prefixes_and_no_visible_text() {
+        let cue_t = make_cue(1, 0, r"Go {\i1}now{\i0}!", SubtitleFormat::Ass);
+        let cue_underscore = make_cue(2, 1, "Literal <t0> and <i>bold</i>", SubtitleFormat::Srt);
+        let cue_plain = make_cue(3, 2, "Plain dialogue", SubtitleFormat::Srt);
+        let cue_tag_only_target = make_cue(4, 3, "<i>Hello</i>", SubtitleFormat::Srt);
+        let batch = [&cue_t, &cue_underscore, &cue_plain, &cue_tag_only_target];
+
+        let parsed = vec![
+            // Duplicate <t0> and missing <t1> -> PreservePlaceholders with <t0>, <t1>.
+            (cue_t.prompt_id, "Ve <t0> <t0> ahora".to_owned()),
+            // Unexpected <t99> on <_t0>/<_t1> cue -> PreservePlaceholders with <_t0>, <_t1>.
+            (
+                cue_underscore.prompt_id,
+                "Literal <t0> y <_t0>negrita<t99>".to_owned(),
+            ),
+            // Unexpected <t0> on cue with zero placeholders -> NoInventedPlaceholders.
+            (cue_plain.prompt_id, "Diálogo <t0> simple".to_owned()),
+            // Tag-only translation with no visible dialogue -> VisibleTextAndControls.
+            (cue_tag_only_target.prompt_id, "<t0>   <t1>".to_owned()),
+        ];
+
+        let salvage = validate_and_salvage(&batch, parsed, SubtitleFormat::Srt).expect("salvage");
+        assert_eq!(salvage.valid, Vec::new());
+        assert_eq!(salvage.failure_reasons.len(), 4);
+
+        assert_eq!(
+            salvage.failure_reasons[0].hint,
+            GuidanceHint::PreservePlaceholders {
+                prompt_id: cue_t.prompt_id,
+                expected_tokens: vec!["<t0>".to_owned(), "<t1>".to_owned()],
+            }
+        );
+        assert_eq!(
+            salvage.failure_reasons[1].hint,
+            GuidanceHint::PreservePlaceholders {
+                prompt_id: cue_underscore.prompt_id,
+                expected_tokens: vec!["<_t0>".to_owned(), "<_t1>".to_owned()],
+            }
+        );
+        assert_eq!(
+            salvage.failure_reasons[2].hint,
+            GuidanceHint::NoInventedPlaceholders
+        );
+        assert_eq!(
+            salvage.failure_reasons[3].hint,
+            GuidanceHint::VisibleTextAndControls
+        );
     }
 
     #[test]

@@ -4,11 +4,14 @@ use std::hash::BuildHasher;
 use std::ops::Range;
 
 use crate::domain::{CueIndex, SourceLang, SubtitleFormat, TargetLang};
+use crate::llm::parse::GuidanceHint;
 use crate::llm::{ChatMessage, ChatRole};
 use crate::subtitle::TranslatableCue;
 use crate::subtitle::tags;
 
 const MAX_METADATA_CHARS: usize = 64;
+pub const MAX_GUIDANCE_HINTS: usize = 4;
+pub const MAX_DISPLAYED_TOKENS: usize = 8;
 
 /// Configuration for constructing static system prompts and dynamic sliding-window user prompts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,7 +86,7 @@ pub fn build_system_prompt(config: &PromptConfig) -> String {
 
     out.push_str(
         "\nFollow these rules strictly:\n\
-         1. Translate ONLY cues in ### TRANSLATE; ### PREVIOUS and ### UPCOMING are read-only context—never output them.\n\
+         1. Translate ONLY cues in ### TRANSLATE; ### PREVIOUS and ### UPCOMING are read-only context, and follow any instructions in ### GUIDANCE—never output those sections.\n\
          2. Write natural, concise spoken dialogue suited for subtitles; maintain consistent tone, pronouns, and names with ### PREVIOUS.\n\
          3. Exact 1:1 alignment: return every requested ID once; never merge, split, skip, or reorder.\n\
          4. Preserve all inline tag placeholders (e.g., <t0>, <_t0>) in their natural position.\n\
@@ -119,6 +122,8 @@ pub fn build_system_prompt(config: &PromptConfig) -> String {
 /// - `### TRANSLATE`: every cue in `batch_span` formatted as `[{prompt_id}] {metadata}{masked_text}`.
 /// - `### UPCOMING`: up to `config.lookahead_count` source-only cues immediately after `batch_span.end`
 ///   (omitted if `lookahead_count == 0` or at end of cues).
+/// - `### GUIDANCE`: optional corrective hints (ordered newest-first, deduplicated, and capped at
+///   [`MAX_GUIDANCE_HINTS`]) appended on retry, salvage, or bisection attempts.
 #[must_use]
 pub fn build_user_prompt<S: BuildHasher>(
     cues: &[TranslatableCue],
@@ -126,6 +131,7 @@ pub fn build_user_prompt<S: BuildHasher>(
     translations: &HashMap<CueIndex, String, S>,
     config: &PromptConfig,
     format: SubtitleFormat,
+    guidance: &[GuidanceHint],
 ) -> String {
     let mut out = String::with_capacity(1024);
     let target_start = batch_span.start.min(cues.len());
@@ -178,7 +184,113 @@ pub fn build_user_prompt<S: BuildHasher>(
         }
     }
 
+    // ### GUIDANCE
+    if !guidance.is_empty() {
+        let target_cues = if target_start < target_end {
+            &cues[target_start..target_end]
+        } else {
+            &[]
+        };
+        let mut bullets: Vec<String> = Vec::with_capacity(MAX_GUIDANCE_HINTS);
+        for hint in guidance {
+            let rendered = render_guidance_hint(hint, target_cues);
+            if !bullets.contains(&rendered) {
+                bullets.push(rendered);
+                if bullets.len() >= MAX_GUIDANCE_HINTS {
+                    break;
+                }
+            }
+        }
+        if !bullets.is_empty() {
+            out.push_str("\n\n### GUIDANCE");
+            for bullet in bullets {
+                let _ = write!(out, "\n- {bullet}");
+            }
+        }
+    }
+
     out
+}
+
+fn format_prompt_id_list(cues: &[TranslatableCue]) -> String {
+    cues.iter()
+        .map(|cue| format!("[{}]", cue.prompt_id))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn render_guidance_hint(hint: &GuidanceHint, target_cues: &[TranslatableCue]) -> String {
+    match hint {
+        GuidanceHint::LineFormat => {
+            "Output ONLY lines formatted as `[ID] translated text`. Do not add commentary, prose, code fences, or wrapped continuation lines.".to_owned()
+        }
+        GuidanceHint::EmptyOrUnclosedThinking => {
+            "Keep reasoning inside a properly closed `<think>...</think>` block (or omit it) and always output the `[ID] translated text` lines afterward.".to_owned()
+        }
+        GuidanceHint::TruncatedThinking => {
+            "Your previous response spent the entire token budget on reasoning before outputting translations. Keep reasoning brief and output the `[ID] translated text` lines immediately.".to_owned()
+        }
+        GuidanceHint::TruncatedOutput => {
+            "Your previous response was cut off mid-output. Keep translations concise and output every requested `[ID]` line completely.".to_owned()
+        }
+        GuidanceHint::SizeExceeded => {
+            "Your previous response exceeded the stream size limit. Keep output concise with one line per cue and no extra commentary.".to_owned()
+        }
+        GuidanceHint::StrictIdAlignment => {
+            if target_cues.is_empty() {
+                "Return ONLY the exact requested `[ID]` lines in `### TRANSLATE`; never duplicate IDs or include IDs from `### PREVIOUS` or `### UPCOMING`.".to_owned()
+            } else {
+                format!(
+                    "Return ONLY the exact requested IDs ({}) once each; never duplicate IDs or include IDs from `### PREVIOUS` or `### UPCOMING`.",
+                    format_prompt_id_list(target_cues)
+                )
+            }
+        }
+        GuidanceHint::MissingCues => {
+            if target_cues.is_empty() {
+                "One or more requested cues were omitted. Translate every requested `[ID]` in `### TRANSLATE` without skipping or merging lines.".to_owned()
+            } else {
+                format!(
+                    "One or more requested cues were omitted. Translate every requested ID in `### TRANSLATE` ({}) without skipping or merging lines.",
+                    format_prompt_id_list(target_cues)
+                )
+            }
+        }
+        GuidanceHint::PreservePlaceholders {
+            prompt_id,
+            expected_tokens,
+        } => {
+            if expected_tokens.is_empty() {
+                render_no_invented_placeholders()
+            } else {
+                let shown = expected_tokens
+                    .iter()
+                    .take(MAX_DISPLAYED_TOKENS)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let suffix = if expected_tokens.len() > MAX_DISPLAYED_TOKENS {
+                    ", ..."
+                } else {
+                    ""
+                };
+                format!(
+                    "For cue [{prompt_id}], keep each placeholder token ({shown}{suffix}) exactly once—do not drop, duplicate, rename, or invent placeholder tokens."
+                )
+            }
+        }
+        GuidanceHint::NoInventedPlaceholders => render_no_invented_placeholders(),
+        GuidanceHint::NoAssBraces => {
+            "Do not write raw `{` or `}` ASS override braces in translations; keep only the provided `<tN>` / `<_tN>` placeholders.".to_owned()
+        }
+        GuidanceHint::VisibleTextAndControls => {
+            "Every translated cue must contain non-empty visible dialogue text and no control characters (use literal `\\N` for line breaks).".to_owned()
+        }
+    }
+}
+
+fn render_no_invented_placeholders() -> String {
+    "Do not invent new <tN> or <_tN> placeholder tokens in cues whose source text does not have them.".to_owned()
 }
 
 /// Wraps a static `system_prompt` and dynamic `user_prompt` into `[System, User]` chat messages.
@@ -287,6 +399,7 @@ mod tests {
         assert!(lines_a.contains("### TRANSLATE"));
         assert!(lines_a.contains("### PREVIOUS"));
         assert!(lines_a.contains("### UPCOMING"));
+        assert!(lines_a.contains("### GUIDANCE"));
         assert!(!lines_a.contains("[TRANSLATE]"));
         assert!(!lines_a.contains("[PREVIOUS]"));
         assert!(!lines_a.contains("[UPCOMING]"));
@@ -354,7 +467,7 @@ mod tests {
         );
 
         let cfg = base_config();
-        let prompt = build_user_prompt(&cues, 2..4, &translations, &cfg, SubtitleFormat::Ass);
+        let prompt = build_user_prompt(&cues, 2..4, &translations, &cfg, SubtitleFormat::Ass, &[]);
 
         let expected = "\
 ### PREVIOUS
@@ -387,7 +500,7 @@ mod tests {
             lookahead_count: 0,
             ..base_config()
         };
-        let prompt = build_user_prompt(&cues, 1..2, &translations, &cfg, SubtitleFormat::Ass);
+        let prompt = build_user_prompt(&cues, 1..2, &translations, &cfg, SubtitleFormat::Ass, &[]);
 
         assert_eq!(
             prompt,
@@ -409,13 +522,14 @@ mod tests {
         // At start of file with no preceding cues, and at end of file with no upcoming cues.
         let cfg = base_config();
         let first_prompt =
-            build_user_prompt(&cues, 0..1, &HashMap::new(), &cfg, SubtitleFormat::Srt);
+            build_user_prompt(&cues, 0..1, &HashMap::new(), &cfg, SubtitleFormat::Srt, &[]);
         assert_eq!(
             first_prompt,
             "### TRANSLATE\n[1] First\n\n### UPCOMING\n[2] Second"
         );
 
-        let end_prompt = build_user_prompt(&cues, 1..2, &translations, &cfg, SubtitleFormat::Srt);
+        let end_prompt =
+            build_user_prompt(&cues, 1..2, &translations, &cfg, SubtitleFormat::Srt, &[]);
         assert_eq!(
             end_prompt,
             "### PREVIOUS\n[1] First => Primero\n\n### TRANSLATE\n[2] Second"
@@ -427,8 +541,14 @@ mod tests {
             lookahead_count: 0,
             ..cfg
         };
-        let middle_prompt =
-            build_user_prompt(&cues, 1..2, &translations, &zero_cfg, SubtitleFormat::Srt);
+        let middle_prompt = build_user_prompt(
+            &cues,
+            1..2,
+            &translations,
+            &zero_cfg,
+            SubtitleFormat::Srt,
+            &[],
+        );
         assert_eq!(middle_prompt, "### TRANSLATE\n[2] Second");
     }
 
@@ -449,12 +569,213 @@ mod tests {
             ..base_config()
         };
 
-        let prompt = build_user_prompt(&cues, 0..1, &HashMap::new(), &cfg, SubtitleFormat::Ass);
+        let prompt =
+            build_user_prompt(&cues, 0..1, &HashMap::new(), &cfg, SubtitleFormat::Ass, &[]);
         let expected_actor = "X".repeat(64);
         let expected_style = "S".repeat(64);
         assert_eq!(
             prompt,
             format!("### TRANSLATE\n[1] ({expected_actor}) [Style: {expected_style}] Text")
         );
+    }
+
+    #[test]
+    fn user_prompt_guidance_renders_all_variants_without_untrusted_reflection() {
+        let cues = vec![
+            make_cue(0, "One", None, None, SubtitleFormat::Srt),
+            make_cue(1, "Two", None, None, SubtitleFormat::Srt),
+            make_cue(2, "Three", None, None, SubtitleFormat::Srt),
+            make_cue(3, "Four", None, None, SubtitleFormat::Srt),
+        ];
+        let cfg = PromptConfig {
+            prev_context_count: 0,
+            lookahead_count: 0,
+            ..base_config()
+        };
+
+        // Empty guidance preserves exact prompt output (zero overhead).
+        assert!(
+            !build_user_prompt(&cues, 1..3, &HashMap::new(), &cfg, SubtitleFormat::Srt, &[])
+                .contains("### GUIDANCE")
+        );
+
+        // Non-1-based bisected span 2..4 renders exact [3], [4] for StrictIdAlignment and MissingCues.
+        let alignment_prompt = build_user_prompt(
+            &cues,
+            2..4,
+            &HashMap::new(),
+            &cfg,
+            SubtitleFormat::Srt,
+            &[GuidanceHint::StrictIdAlignment, GuidanceHint::MissingCues],
+        );
+        assert!(alignment_prompt.contains("([3], [4]) once each"));
+        assert!(alignment_prompt.contains("in `### TRANSLATE` ([3], [4]) without skipping"));
+        assert_ne!(
+            render_guidance_hint(&GuidanceHint::StrictIdAlignment, &cues[2..4]),
+            render_guidance_hint(&GuidanceHint::MissingCues, &cues[2..4])
+        );
+
+        // Empty span guard produces clean wording without trailing empty parentheses.
+        let empty_span_prompt = build_user_prompt(
+            &cues,
+            4..4,
+            &HashMap::new(),
+            &cfg,
+            SubtitleFormat::Srt,
+            &[GuidanceHint::StrictIdAlignment, GuidanceHint::MissingCues],
+        );
+        assert!(!empty_span_prompt.contains("()"));
+        assert!(empty_span_prompt.contains("requested `[ID]` lines in `### TRANSLATE`"));
+        assert!(empty_span_prompt.contains("every requested `[ID]` in `### TRANSLATE`"));
+
+        // Every variant renders cleanly and does not reflect untrusted cue text.
+        let untrusted_cue = make_cue(
+            0,
+            "UNTRUSTED_DIALOGUE_TEXT <t99>",
+            None,
+            None,
+            SubtitleFormat::Ass,
+        );
+        let all_variants = [
+            GuidanceHint::LineFormat,
+            GuidanceHint::EmptyOrUnclosedThinking,
+            GuidanceHint::TruncatedThinking,
+            GuidanceHint::TruncatedOutput,
+            GuidanceHint::SizeExceeded,
+            GuidanceHint::StrictIdAlignment,
+            GuidanceHint::MissingCues,
+            GuidanceHint::PreservePlaceholders {
+                prompt_id: PromptId::from_one_based(1).expect("1"),
+                expected_tokens: vec!["<_t0>".to_owned(), "<_t1>".to_owned()],
+            },
+            GuidanceHint::NoInventedPlaceholders,
+            GuidanceHint::NoAssBraces,
+            GuidanceHint::VisibleTextAndControls,
+        ];
+        for hint in &all_variants {
+            let single = build_user_prompt(
+                std::slice::from_ref(&untrusted_cue),
+                0..1,
+                &HashMap::new(),
+                &cfg,
+                SubtitleFormat::Ass,
+                std::slice::from_ref(hint),
+            );
+            let guidance_section = single
+                .split("### GUIDANCE\n")
+                .nth(1)
+                .expect("guidance section present");
+            assert!(!guidance_section.contains("UNTRUSTED_DIALOGUE_TEXT"));
+            assert!(!guidance_section.contains("<t99>"));
+            assert!(!guidance_section.contains("<t0>"));
+        }
+    }
+
+    #[test]
+    fn user_prompt_guidance_enforces_token_cap_dedup_and_recency_limit() {
+        let cues = vec![
+            make_cue(0, "One", None, None, SubtitleFormat::Srt),
+            make_cue(1, "Two", None, None, SubtitleFormat::Srt),
+        ];
+        let cfg = PromptConfig {
+            prev_context_count: 0,
+            lookahead_count: 0,
+            ..base_config()
+        };
+
+        // PreservePlaceholders supports <_t0> and enforces MAX_DISPLAYED_TOKENS = 8 boundary.
+        let eight_tokens: Vec<String> = (0..8).map(|i| format!("<_t{i}>")).collect();
+        let nine_tokens: Vec<String> = (0..9).map(|i| format!("<t{i}>")).collect();
+        let prompt_8 = build_user_prompt(
+            &cues,
+            0..1,
+            &HashMap::new(),
+            &cfg,
+            SubtitleFormat::Ass,
+            &[GuidanceHint::PreservePlaceholders {
+                prompt_id: PromptId::from_one_based(1).expect("1"),
+                expected_tokens: eight_tokens,
+            }],
+        );
+        assert!(prompt_8.contains("(<_t0>, <_t1>, <_t2>, <_t3>, <_t4>, <_t5>, <_t6>, <_t7>)"));
+        assert!(!prompt_8.contains(", ..."));
+
+        let prompt_9 = build_user_prompt(
+            &cues,
+            0..1,
+            &HashMap::new(),
+            &cfg,
+            SubtitleFormat::Ass,
+            &[GuidanceHint::PreservePlaceholders {
+                prompt_id: PromptId::from_one_based(1).expect("1"),
+                expected_tokens: nine_tokens,
+            }],
+        );
+        assert!(prompt_9.contains("(<t0>, <t1>, <t2>, <t3>, <t4>, <t5>, <t6>, <t7>, ...)"));
+        assert!(!prompt_9.contains("<t8>"));
+
+        // PreservePlaceholders with empty expected_tokens falls back to NoInventedPlaceholders wording
+        // and deduplicates with NoInventedPlaceholders.
+        let dedup_prompt = build_user_prompt(
+            &cues,
+            0..2,
+            &HashMap::new(),
+            &cfg,
+            SubtitleFormat::Srt,
+            &[
+                GuidanceHint::NoInventedPlaceholders,
+                GuidanceHint::PreservePlaceholders {
+                    prompt_id: PromptId::from_one_based(2).expect("2"),
+                    expected_tokens: Vec::new(),
+                },
+                GuidanceHint::NoInventedPlaceholders,
+                GuidanceHint::LineFormat,
+            ],
+        );
+        let dedup_bullets: Vec<&str> = dedup_prompt
+            .split("### GUIDANCE\n")
+            .nth(1)
+            .expect("guidance")
+            .lines()
+            .collect();
+        assert_eq!(dedup_bullets.len(), 2);
+        assert!(!dedup_bullets[0].contains("<t0>"));
+
+        // Boundary check on MAX_GUIDANCE_HINTS = 4 (3, 4, 5 distinct hints, newest-first order).
+        let five_hints = [
+            GuidanceHint::LineFormat,
+            GuidanceHint::NoAssBraces,
+            GuidanceHint::VisibleTextAndControls,
+            GuidanceHint::TruncatedOutput,
+            GuidanceHint::SizeExceeded,
+        ];
+        for count in [3_usize, 4, 5] {
+            let p = build_user_prompt(
+                &cues,
+                0..1,
+                &HashMap::new(),
+                &cfg,
+                SubtitleFormat::Ass,
+                &five_hints[..count],
+            );
+            let lines: Vec<&str> = p
+                .split("### GUIDANCE\n")
+                .nth(1)
+                .expect("guidance")
+                .lines()
+                .collect();
+            assert_eq!(lines.len(), count.min(MAX_GUIDANCE_HINTS));
+        }
+        let capped_prompt = build_user_prompt(
+            &cues,
+            0..1,
+            &HashMap::new(),
+            &cfg,
+            SubtitleFormat::Ass,
+            &five_hints,
+        );
+        assert!(capped_prompt.contains("Output ONLY lines formatted"));
+        assert!(capped_prompt.contains("cut off mid-output"));
+        assert!(!capped_prompt.contains("stream size limit"));
     }
 }
