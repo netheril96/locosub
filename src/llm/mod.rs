@@ -8,7 +8,7 @@ use std::future::Future;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::domain::{ActiveOutputFormat, ExtraBody, MaxTokens, ModelId, Temperature, ThinkingMode};
+use crate::domain::{ExtraBody, MaxTokens, ModelId, Temperature, ThinkingMode};
 use crate::error::LlmError;
 
 /// Role of a chat message sent in a completion request.
@@ -34,7 +34,6 @@ pub struct CompletionRequest {
     pub messages: Vec<ChatMessage>,
     pub temperature: Temperature,
     pub max_tokens: Option<MaxTokens>,
-    pub output_format: ActiveOutputFormat,
     pub thinking: ThinkingMode,
     pub extra_body: Option<ExtraBody>,
 }
@@ -97,28 +96,4 @@ pub trait LlmClient: Send + Sync {
     ) -> impl Future<Output = Result<CompletionResponse, LlmError>> + Send
     where
         F: FnMut(StreamEvent) + Send;
-}
-
-/// Returns the compact JSON Schema `serde_json::Value` for `{"items": [{"i": <integer>, "t": <string>}]}`.
-#[must_use]
-pub fn translation_json_schema() -> serde_json::Value {
-    serde_json::json!({
-        "type": "object",
-        "properties": {
-            "items": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "i": { "type": "integer" },
-                        "t": { "type": "string" }
-                    },
-                    "required": ["i", "t"],
-                    "additionalProperties": false
-                }
-            }
-        },
-        "required": ["items"],
-        "additionalProperties": false
-    })
 }

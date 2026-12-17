@@ -196,32 +196,21 @@ async fn handle_connection(
         {
             // Write partial SSE chunk with neither finish_reason nor [DONE], then drop TCP.
             let _ = socket
-                .write_all(
-                    b"data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"items\\\":[\"}}]}\n\n",
-                )
+                .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"[1] Partial\"}}]}\n\n")
                 .await;
             let _ = socket.shutdown().await;
             return;
         }
 
-        let is_json_schema = req_json.get("response_format").is_some();
-        let payload = if is_json_schema {
-            let items: Vec<serde_json::Value> = cues
-                .iter()
-                .map(|(id, body)| {
-                    serde_json::json!({
-                        "i": id,
-                        "t": format!("TR[{id}] {body}")
-                    })
-                })
-                .collect();
-            serde_json::json!({ "items": items }).to_string()
-        } else {
-            cues.iter()
-                .map(|(id, body)| format!("[{id}] TR[{id}] {body}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        assert!(
+            req_json.get("response_format").is_none(),
+            "response_format must not be sent"
+        );
+        let payload = cues
+            .iter()
+            .map(|(id, body)| format!("[{id}] TR[{id}] {body}"))
+            .collect::<Vec<_>>()
+            .join("\n");
 
         // Stream in two chunks to exercise incremental SSE assembly across UTF-8 content.
         let split_at = payload

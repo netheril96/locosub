@@ -7,7 +7,7 @@ use crate::config::{
     ResolvedModels, ResolvedTranslate, TranslateOverrides, resolve_export, resolve_models,
     resolve_translate,
 };
-use crate::domain::{BilingualLineBreaks, BilingualOrder, OutputFormatMode, ThinkingMode};
+use crate::domain::{BilingualLineBreaks, BilingualOrder, ThinkingMode};
 use crate::error::ConfigError;
 
 /// Command-line interface for `locosub`.
@@ -62,25 +62,6 @@ impl From<CliPreset> for PresetChoice {
             CliPreset::Ollama => Self::Ollama,
             CliPreset::Strata => Self::Strata,
             CliPreset::Custom => Self::Custom,
-        }
-    }
-}
-
-/// Structured output format CLI choices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum CliFormat {
-    Auto,
-    #[value(name = "json-schema")]
-    JsonSchema,
-    Lines,
-}
-
-impl From<CliFormat> for OutputFormatMode {
-    fn from(value: CliFormat) -> Self {
-        match value {
-            CliFormat::Auto => Self::Auto,
-            CliFormat::JsonSchema => Self::JsonSchema,
-            CliFormat::Lines => Self::Lines,
         }
     }
 }
@@ -206,11 +187,6 @@ pub struct TranslateArgs {
     #[arg(short = 'm', long, value_name = "ID")]
     pub model: Option<String>,
 
-    /// Structured output format (`auto` uses `lines` when `--thinking` is `low|medium|high`,
-    /// and `json-schema` with automatic downgrade to `lines` on HTTP 400/422 otherwise).
-    #[arg(long, value_enum)]
-    pub format: Option<CliFormat>,
-
     /// Reasoning / thinking intensity sent to the endpoint (default: default).
     #[arg(long, value_enum)]
     pub thinking: Option<CliThinking>,
@@ -313,7 +289,6 @@ impl TranslateArgs {
                 base_url: self.base_url.clone(),
                 api_key: self.api_key.clone(),
                 model: self.model.clone(),
-                format: self.format.map(Into::into),
                 thinking: self.thinking.map(Into::into),
                 temperature: self.temperature,
                 max_tokens: self.max_tokens,
@@ -490,8 +465,6 @@ mod tests {
             "ollama",
             "-m",
             "qwen3",
-            "--format",
-            "auto",
             "--thinking",
             "medium",
             "--temperature",
@@ -551,15 +524,27 @@ mod tests {
             &["ed", "op", "sign"]
         );
 
-        // Verify --format and --idle-timeout help text mention required contract details
+        // Verify --format was removed and --idle-timeout help text mentions required contract details.
         let mut cmd = Cli::command();
         let translate_cmd = cmd
             .find_subcommand_mut("translate")
             .expect("translate subcommand");
         let help_text = translate_cmd.render_long_help().to_string();
-        assert!(help_text.contains("low|medium|high"));
-        assert!(help_text.contains("400/422"));
+        assert!(!help_text.contains("--format"));
         assert!(help_text.contains("300"));
+
+        assert!(
+            Cli::try_parse_from([
+                "locosub",
+                "translate",
+                "ep01.ass",
+                "-t",
+                "Spanish",
+                "--format",
+                "lines",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

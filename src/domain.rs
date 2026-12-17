@@ -26,7 +26,6 @@ pub const DEFAULT_LOOKAHEAD: usize = 4;
 pub const DEFAULT_GAP_MS: u64 = 2500;
 pub const DEFAULT_TEMPERATURE: f32 = 0.3;
 
-pub const DEFAULT_FORMAT: OutputFormatMode = OutputFormatMode::Auto;
 pub const DEFAULT_THINKING: ThinkingMode = ThinkingMode::Default;
 pub const DEFAULT_OUTPUT_MODE: OutputMode = OutputMode::Replace;
 pub const DEFAULT_BILINGUAL_ORDER: BilingualOrder = BilingualOrder::TranslatedFirst;
@@ -753,29 +752,6 @@ impl Default for Preset {
     fn default() -> Self {
         DEFAULT_PRESET
     }
-}
-
-/// Requested structured output mode (including automatic downgrade).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum OutputFormatMode {
-    Auto,
-    JsonSchema,
-    Lines,
-}
-
-impl Default for OutputFormatMode {
-    fn default() -> Self {
-        DEFAULT_FORMAT
-    }
-}
-
-/// Concrete active wire format used for an LLM request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ActiveOutputFormat {
-    JsonSchema,
-    Lines,
 }
 
 /// Reasoning / thinking intensity passed to local LLM backends.

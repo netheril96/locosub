@@ -7,9 +7,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::checkpoint::{ExportCheckpointData, JsonlCheckpoint, RunFingerprint, write_atomic};
 use crate::domain::{
-    ActiveOutputFormat, BilingualConfig, CueIndex, ExtraBody, MAX_INPUT_FILE_BYTES, MaxTokens,
-    ModelId, OutputFormatMode, OutputMode, Sha256Hex, SkipStyles, SourceLang, SubtitleFormat,
-    TargetLang, Temperature, ThinkingMode,
+    BilingualConfig, CueIndex, ExtraBody, MAX_INPUT_FILE_BYTES, MaxTokens, ModelId, OutputMode,
+    Sha256Hex, SkipStyles, SourceLang, SubtitleFormat, TargetLang, Temperature, ThinkingMode,
 };
 use crate::error::{LlmError, PipelineError, SubtitleError};
 use crate::llm::parse::{self, SalvageResult};
@@ -102,7 +101,6 @@ pub struct TranslateRequest {
     pub chunk_config: ChunkConfig,
     pub prev_context_count: usize,
     pub lookahead_count: usize,
-    pub format_mode: OutputFormatMode,
     pub thinking_mode: ThinkingMode,
     pub temperature: Temperature,
     pub max_tokens: Option<MaxTokens>,
@@ -146,7 +144,6 @@ struct WorkItem {
 
 struct SessionState {
     active_thinking: ThinkingMode,
-    active_format: ActiveOutputFormat,
     system_prompt: String,
     first_request_settled: bool,
 }
@@ -349,7 +346,6 @@ impl<C: LlmClient, O: ProgressObserver + Send> Runner<C, O> {
                 messages: prompt::build_messages(&session.system_prompt, user_prompt),
                 temperature: req.temperature,
                 max_tokens: req.max_tokens,
-                output_format: session.active_format,
                 thinking: session.active_thinking,
                 extra_body: req.extra_body.clone(),
             };
@@ -376,12 +372,7 @@ impl<C: LlmClient, O: ProgressObserver + Send> Runner<C, O> {
                                 ..
                             }
                         )
-                        && try_capability_fallback(
-                            req.format_mode,
-                            prompt_config,
-                            session,
-                            &mut self.observer,
-                        )
+                        && try_capability_fallback(session, &mut self.observer)
                     {
                         work_queue.push_front(item);
                         continue;
@@ -405,7 +396,6 @@ impl<C: LlmClient, O: ProgressObserver + Send> Runner<C, O> {
                 item,
                 format,
                 cues,
-                session.active_format,
                 checkpoint,
                 translations,
                 completed_indices,
@@ -475,7 +465,6 @@ impl<C: LlmClient, O: ProgressObserver + Send> Runner<C, O> {
         item: WorkItem,
         format: SubtitleFormat,
         cues: &[TranslatableCue],
-        active_format: ActiveOutputFormat,
         checkpoint: &mut JsonlCheckpoint,
         translations: &mut HashMap<CueIndex, String>,
         completed_indices: &mut HashSet<CueIndex>,
@@ -491,7 +480,7 @@ impl<C: LlmClient, O: ProgressObserver + Send> Runner<C, O> {
             }
         };
 
-        let parsed_items = match parse::parse_batch_items(&payload, active_format) {
+        let parsed_items = match parse::parse_batch_items(&payload) {
             Ok(items) => items,
             Err(err) => {
                 return self.retry_or_bisect_batch(item, cues, work_queue, &err.to_string());
@@ -644,30 +633,16 @@ pub fn export_from_checkpoint(
 
 fn init_session(req: &TranslateRequest, prompt_config: &PromptConfig) -> SessionState {
     let active_thinking = req.thinking_mode;
-    let active_format = match req.format_mode {
-        OutputFormatMode::JsonSchema => ActiveOutputFormat::JsonSchema,
-        OutputFormatMode::Lines => ActiveOutputFormat::Lines,
-        OutputFormatMode::Auto => {
-            if matches!(active_thinking, ThinkingMode::Default | ThinkingMode::Off) {
-                ActiveOutputFormat::JsonSchema
-            } else {
-                ActiveOutputFormat::Lines
-            }
-        }
-    };
-    let system_prompt = prompt::build_system_prompt(prompt_config, active_format);
+    let system_prompt = prompt::build_system_prompt(prompt_config);
 
     SessionState {
         active_thinking,
-        active_format,
         system_prompt,
         first_request_settled: false,
     }
 }
 
 fn try_capability_fallback(
-    format_mode: OutputFormatMode,
-    prompt_config: &PromptConfig,
     session: &mut SessionState,
     observer: &mut impl ProgressObserver,
 ) -> bool {
@@ -676,17 +651,6 @@ fn try_capability_fallback(
             "endpoint rejected thinking parameters (HTTP 400/422); disabling thinking for this session",
         );
         session.active_thinking = ThinkingMode::Default;
-        return true;
-    }
-
-    if format_mode == OutputFormatMode::Auto
-        && session.active_format == ActiveOutputFormat::JsonSchema
-    {
-        observer.on_warning(
-            "endpoint rejected json_schema format (HTTP 400/422); downgrading to lines format",
-        );
-        session.active_format = ActiveOutputFormat::Lines;
-        session.system_prompt = prompt::build_system_prompt(prompt_config, session.active_format);
         return true;
     }
 
@@ -977,7 +941,6 @@ mod tests {
             chunk_config: ChunkConfig::default(),
             prev_context_count: 6,
             lookahead_count: 4,
-            format_mode: OutputFormatMode::Auto,
             thinking_mode: ThinkingMode::Default,
             temperature: Temperature::default(),
             max_tokens: None,
@@ -1035,9 +998,7 @@ Second line
         let handler: CompletionHandler = Box::new(|_req, on_ev| {
             on_ev(StreamEvent::ThinkingDelta("thinking".to_owned()));
             on_ev(StreamEvent::ContentDelta("content".to_owned()));
-            Ok(ok_completion(
-                r#"{"items":[{"i":1,"t":"<t0>Hola<t1> mundo"},{"i":2,"t":"Segunda línea"}]}"#,
-            ))
+            Ok(ok_completion("[1] <t0>Hola<t1> mundo\n[2] Segunda línea"))
         });
         let client = FakeLlmClient::with_handlers(vec![handler]);
         let mut runner = Runner::new(client, RecordingObserver::default());
@@ -1092,8 +1053,7 @@ Dialogue: 0,0:00:02.50,0:00:03.50,Default,,0,0,0,,{\\p1}m 0 0 l 10 10
         ass_req.checkpoint_path = dir.path().join("ass.locosub.jsonl");
         ass_req.keep_checkpoint = true;
 
-        let ass_client =
-            FakeLlmClient::with_responses([Ok(ok_completion(r#"{"items":[{"i":1,"t":"Uno"}]}"#))]);
+        let ass_client = FakeLlmClient::with_responses([Ok(ok_completion("[1] Uno"))]);
         let mut ass_runner = Runner::new(ass_client, NoopProgressObserver);
         let ass_summary = ass_runner
             .translate(&ass_req, CancellationToken::new())
@@ -1149,8 +1109,7 @@ Dialogue: 0,0:00:02.50,0:00:03.50,Default,,0,0,0,,{\\p1}m 0 0 l 10 10
         ));
 
         // 1 model -> succeeds
-        let single_client =
-            FakeLlmClient::with_responses([Ok(ok_completion(r#"{"items":[{"i":1,"t":"Hola"}]}"#))]);
+        let single_client = FakeLlmClient::with_responses([Ok(ok_completion("[1] Hola"))]);
         let mut one_runner = Runner::new(single_client, NoopProgressObserver);
         let summary = one_runner
             .translate(&req, CancellationToken::new())
@@ -1160,7 +1119,7 @@ Dialogue: 0,0:00:02.50,0:00:03.50,Default,,0,0,0,,{\\p1}m 0 0 l 10 10
     }
 
     #[tokio::test]
-    async fn capability_fallback_precedence_and_auto_thinking_format() {
+    async fn capability_fallback_disables_thinking_on_first_request_400_422() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("in.srt"),
@@ -1168,24 +1127,19 @@ Dialogue: 0,0:00:02.50,0:00:03.50,Default,,0,0,0,,{\\p1}m 0 0 l 10 10
         )
         .expect("write");
 
-        // Auto + Off: 422 drops thinking first -> 400 downgrades JsonSchema -> Lines (rebuilding system prompt) -> ok.
+        // ThinkingMode::Off + first-request HTTP 422 drops thinking to Default -> ok.
         let mut req = base_translate_req(
             dir.path(),
             "in.srt",
             OutputTargets::Replace(dir.path().join("out.srt")),
         );
         req.no_resume = true;
-        req.format_mode = OutputFormatMode::Auto;
         req.thinking_mode = ThinkingMode::Off;
 
         let client = FakeLlmClient::with_responses([
             Err(LlmError::HttpRejected {
                 status: 422,
                 body: "thinking unsupported".to_owned(),
-            }),
-            Err(LlmError::HttpRejected {
-                status: 400,
-                body: "json_schema unsupported".to_owned(),
             }),
             Ok(ok_completion("[1] Uno\n[2] Dos")),
         ]);
@@ -1197,34 +1151,16 @@ Dialogue: 0,0:00:02.50,0:00:03.50,Default,,0,0,0,,{\\p1}m 0 0 l 10 10
 
         let (client, observer) = runner.into_parts();
         let reqs = client.recorded_requests();
-        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs.len(), 2);
         assert_eq!(reqs[0].thinking, ThinkingMode::Off);
-        assert_eq!(reqs[0].output_format, ActiveOutputFormat::JsonSchema);
         assert_eq!(reqs[1].thinking, ThinkingMode::Default);
-        assert_eq!(reqs[1].output_format, ActiveOutputFormat::JsonSchema);
         assert_eq!(system_message(&reqs[0]), system_message(&reqs[1]));
-        assert_eq!(reqs[2].thinking, ThinkingMode::Default);
-        assert_eq!(reqs[2].output_format, ActiveOutputFormat::Lines);
-        assert_ne!(system_message(&reqs[1]), system_message(&reqs[2]));
-        assert!(system_message(&reqs[2]).contains("[ID] translated text"));
-        assert_eq!(observer.warnings.len(), 2);
-
-        // Auto + ThinkingMode::Low starts directly in ActiveOutputFormat::Lines.
-        req.thinking_mode = ThinkingMode::Low;
-        let low_client = FakeLlmClient::with_responses([Ok(ok_completion("[1] Uno\n[2] Dos"))]);
-        let mut low_runner = Runner::new(low_client, NoopProgressObserver);
-        low_runner
-            .translate(&req, CancellationToken::new())
-            .await
-            .expect("auto with thinking starts in lines");
-        assert_eq!(
-            low_runner.client().recorded_requests()[0].output_format,
-            ActiveOutputFormat::Lines
-        );
+        assert!(system_message(&reqs[1]).contains("[ID] translated text"));
+        assert_eq!(observer.warnings.len(), 1);
     }
 
     #[tokio::test]
-    async fn capability_fallback_skips_explicit_format_non_400_422_and_settled_batch2() {
+    async fn capability_fallback_skips_default_thinking_non_400_422_and_settled_batch2() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("in.srt"),
@@ -1239,16 +1175,15 @@ Dialogue: 0,0:00:02.50,0:00:03.50,Default,,0,0,0,,{\\p1}m 0 0 l 10 10
         );
         req.no_resume = true;
 
-        // Explicit JsonSchema + Default: 400 fails fast without downgrading to Lines.
-        req.format_mode = OutputFormatMode::JsonSchema;
+        // ThinkingMode::Default + HTTP 400 fails fast without retrying.
         req.thinking_mode = ThinkingMode::Default;
-        let explicit_client = FakeLlmClient::with_responses([Err(LlmError::HttpRejected {
+        let default_client = FakeLlmClient::with_responses([Err(LlmError::HttpRejected {
             status: 400,
-            body: "bad schema".to_owned(),
+            body: "bad request".to_owned(),
         })]);
-        let mut explicit_runner = Runner::new(explicit_client, NoopProgressObserver);
+        let mut default_runner = Runner::new(default_client, NoopProgressObserver);
         assert!(matches!(
-            explicit_runner
+            default_runner
                 .translate(&req, CancellationToken::new())
                 .await,
             Err(PipelineError::Llm(LlmError::HttpRejected {
@@ -1256,10 +1191,9 @@ Dialogue: 0,0:00:02.50,0:00:03.50,Default,,0,0,0,,{\\p1}m 0 0 l 10 10
                 ..
             }))
         ));
-        assert_eq!(explicit_runner.client().recorded_requests().len(), 1);
+        assert_eq!(default_runner.client().recorded_requests().len(), 1);
 
         // Status 413 on first request does NOT trigger capability fallback.
-        req.format_mode = OutputFormatMode::Auto;
         req.thinking_mode = ThinkingMode::Off;
         let client_413 = FakeLlmClient::with_responses([Err(LlmError::HttpRejected {
             status: 413,
@@ -1287,10 +1221,9 @@ Dialogue: 0,0:00:02.50,0:00:03.50,Default,,0,0,0,,{\\p1}m 0 0 l 10 10
             OutputTargets::Replace(dir.path().join("batch2_out.srt")),
         );
         batch2_req.no_resume = true;
-        batch2_req.format_mode = OutputFormatMode::Auto;
         batch2_req.thinking_mode = ThinkingMode::Off;
         let batch2_client = FakeLlmClient::with_responses([
-            Ok(ok_completion(r#"{"items":[{"i":1,"t":"Uno"}]}"#)),
+            Ok(ok_completion("[1] Uno")),
             Err(LlmError::HttpRejected {
                 status: 400,
                 body: "late 400".to_owned(),
@@ -1352,11 +1285,9 @@ Cue six
         // Next call must request ONLY [2] with [1] in ### PREVIOUS and [3],[4] in ### UPCOMING.
         // Third call must request ONLY [5] with [3],[4] in ### PREVIOUS and [6] in ### UPCOMING.
         let client = FakeLlmClient::with_responses([
-            Ok(ok_completion(
-                r#"{"items":[{"i":1,"t":"Uno"},{"i":3,"t":"Tres"},{"i":4,"t":"Cuatro"},{"i":6,"t":"Seis"}]}"#,
-            )),
-            Ok(ok_completion(r#"{"items":[{"i":2,"t":"Dos"}]}"#)),
-            Ok(ok_completion(r#"{"items":[{"i":5,"t":"Cinco"}]}"#)),
+            Ok(ok_completion("[1] Uno\n[3] Tres\n[4] Cuatro\n[6] Seis")),
+            Ok(ok_completion("[2] Dos")),
+            Ok(ok_completion("[5] Cinco")),
         ]);
         let mut runner = Runner::new(client, RecordingObserver::default());
         runner
@@ -1416,22 +1347,22 @@ D
             Err(LlmError::TruncatedThinking),
             // [0..2] -> TruncatedOutput -> immediate bisect into [0..1], [1..2]
             Ok(CompletionResponse {
-                content: r#"{"items":[{"i":1,"t":"A"#.to_owned(),
+                content: "[1] A".to_owned(),
                 reasoning: String::new(),
                 finish_reason: Some(FinishReason::Length),
                 saw_done: false,
             }),
             // [0..1] -> ok
-            Ok(ok_completion(r#"{"items":[{"i":1,"t":"A_es"}]}"#)),
+            Ok(ok_completion("[1] A_es")),
             // [1..2] -> ok
-            Ok(ok_completion(r#"{"items":[{"i":2,"t":"B_es"}]}"#)),
+            Ok(ok_completion("[2] B_es")),
             // [2..4] -> ResponseSizeExceeded -> immediate bisect into [2..3], [3..4]
             Err(LlmError::ResponseSizeExceeded { max_bytes: 4096 }),
             // [2..3] -> ok
-            Ok(ok_completion(r#"{"items":[{"i":3,"t":"C_es"}]}"#)),
+            Ok(ok_completion("[3] C_es")),
             // [3..4] -> LineSizeExceeded once on singleton -> retry -> ok
             Err(LlmError::LineSizeExceeded { max_bytes: 1024 }),
-            Ok(ok_completion(r#"{"items":[{"i":4,"t":"D_es"}]}"#)),
+            Ok(ok_completion("[4] D_es")),
         ]);
 
         let mut runner = Runner::new(client, NoopProgressObserver);
@@ -1474,9 +1405,7 @@ D
                 status: 503,
                 body: "busy".to_owned(),
             }),
-            Ok(ok_completion(
-                r#"{"items":[{"i":1,"t":"Uno"},{"i":2,"t":"Dos"}]}"#,
-            )),
+            Ok(ok_completion("[1] Uno\n[2] Dos")),
         ]);
         let mut retry_runner = Runner::new(retry_client, NoopProgressObserver);
         retry_runner
@@ -1540,10 +1469,10 @@ First
 
         // Batch 1 (cue 1) succeeds; Batch 2 (cue 2) drops <t0>/<t1> placeholders on all 3 attempts.
         let client = FakeLlmClient::with_responses([
-            Ok(ok_completion(r#"{"items":[{"i":1,"t":"Primero"}]}"#)),
-            Ok(ok_completion(r#"{"items":[{"i":2,"t":"Roto"}]}"#)),
-            Ok(ok_completion(r#"{"items":[{"i":2,"t":"Roto"}]}"#)),
-            Ok(ok_completion(r#"{"items":[{"i":2,"t":"Roto"}]}"#)),
+            Ok(ok_completion("[1] Primero")),
+            Ok(ok_completion("[2] Roto")),
+            Ok(ok_completion("[2] Roto")),
+            Ok(ok_completion("[2] Roto")),
         ]);
         let mut runner = Runner::new(client, NoopProgressObserver);
         let err = runner
@@ -1594,12 +1523,8 @@ Four
         );
         baseline_req.checkpoint_path = dir.path().join("baseline.jsonl");
         let baseline_client = FakeLlmClient::with_responses([
-            Ok(ok_completion(
-                r#"{"items":[{"i":1,"t":"Uno"},{"i":2,"t":"Dos"}]}"#,
-            )),
-            Ok(ok_completion(
-                r#"{"items":[{"i":3,"t":"Tres"},{"i":4,"t":"Cuatro"}]}"#,
-            )),
+            Ok(ok_completion("[1] Uno\n[2] Dos")),
+            Ok(ok_completion("[3] Tres\n[4] Cuatro")),
         ]);
         Runner::new(baseline_client, NoopProgressObserver)
             .translate(&baseline_req, CancellationToken::new())
@@ -1618,11 +1543,7 @@ Four
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
 
-        let h1: CompletionHandler = Box::new(|_req, _on_ev| {
-            Ok(ok_completion(
-                r#"{"items":[{"i":1,"t":"Uno"},{"i":2,"t":"Dos"}]}"#,
-            ))
-        });
+        let h1: CompletionHandler = Box::new(|_req, _on_ev| Ok(ok_completion("[1] Uno\n[2] Dos")));
         let h2: CompletionHandler = Box::new(move |_req, _on_ev| {
             cancel_clone.cancel();
             Err(LlmError::Cancelled)
@@ -1640,9 +1561,8 @@ Four
         assert!(resume_req.checkpoint_path.exists());
 
         // 3) Resume run: must NOT re-request batch 1 and must yield byte-identical output.
-        let resume_client = FakeLlmClient::with_responses([Ok(ok_completion(
-            r#"{"items":[{"i":3,"t":"Tres"},{"i":4,"t":"Cuatro"}]}"#,
-        ))]);
+        let resume_client =
+            FakeLlmClient::with_responses([Ok(ok_completion("[3] Tres\n[4] Cuatro"))]);
         let mut resume_runner = Runner::new(resume_client, NoopProgressObserver);
         let summary = resume_runner
             .translate(&resume_req, CancellationToken::new())
@@ -1683,8 +1603,8 @@ World
         );
         req.keep_checkpoint = true;
         let client = FakeLlmClient::with_responses([
-            Ok(ok_completion(r#"{"items":[{"i":1,"t":"Hola"}]}"#)),
-            Ok(ok_completion(r#"{"items":[{"i":2,"t":"Mundo"}]}"#)),
+            Ok(ok_completion("[1] Hola")),
+            Ok(ok_completion("[2] Mundo")),
         ]);
         Runner::new(client, NoopProgressObserver)
             .translate(&req, CancellationToken::new())
@@ -1768,18 +1688,14 @@ World
             OutputTargets::Replace(out_path.clone()),
         );
 
-        // 2-cue batch fails 3 times (initial + 2 retries) with ID shift / malformed JSON,
+        // 2-cue batch fails 3 times (initial + 2 retries) with parse error / ID shift / duplicate,
         // then bisects into [0..1] and [1..2] which both succeed.
         let client = FakeLlmClient::with_responses([
-            Ok(ok_completion("not json")),
-            Ok(ok_completion(
-                r#"{"items":[{"i":1,"t":"Uno"},{"i":99,"t":"Bogus"}]}"#,
-            )),
-            Ok(ok_completion(
-                r#"{"items":[{"i":1,"t":"Uno"},{"i":1,"t":"Dup"}]}"#,
-            )),
-            Ok(ok_completion(r#"{"items":[{"i":1,"t":"Uno"}]}"#)),
-            Ok(ok_completion(r#"{"items":[{"i":2,"t":"Dos"}]}"#)),
+            Ok(ok_completion("not valid line format")),
+            Ok(ok_completion("[1] Uno\n[99] Bogus")),
+            Ok(ok_completion("[1] Uno\n[1] Dup")),
+            Ok(ok_completion("[1] Uno")),
+            Ok(ok_completion("[2] Dos")),
         ]);
         let mut runner = Runner::new(client, NoopProgressObserver);
         runner

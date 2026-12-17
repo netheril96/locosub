@@ -5,15 +5,10 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::domain::{
-    ActiveOutputFormat, ApiKey, IdleTimeout, MAX_SSE_RESPONSE_BYTES, ModelId, Preset, ThinkingMode,
-};
+use crate::domain::{ApiKey, IdleTimeout, MAX_SSE_RESPONSE_BYTES, ModelId, Preset, ThinkingMode};
 use crate::error::LlmError;
 use crate::llm::parse::SseAccumulator;
-use crate::llm::{
-    ChatRole, CompletionRequest, CompletionResponse, LlmClient, StreamEvent,
-    translation_json_schema,
-};
+use crate::llm::{ChatRole, CompletionRequest, CompletionResponse, LlmClient, StreamEvent};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
@@ -121,20 +116,6 @@ impl OpenAiClient {
             map.insert(
                 "max_tokens".to_owned(),
                 serde_json::Value::from(max_tokens.get()),
-            );
-        }
-
-        if req.output_format == ActiveOutputFormat::JsonSchema {
-            map.insert(
-                "response_format".to_owned(),
-                serde_json::json!({
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": "subtitle_translations",
-                        "strict": true,
-                        "schema": translation_json_schema(),
-                    }
-                }),
             );
         }
 
@@ -502,11 +483,7 @@ mod tests {
         (port, handle)
     }
 
-    fn sample_request(
-        output_format: ActiveOutputFormat,
-        thinking: ThinkingMode,
-        extra_body: Option<ExtraBody>,
-    ) -> CompletionRequest {
+    fn sample_request(thinking: ThinkingMode, extra_body: Option<ExtraBody>) -> CompletionRequest {
         CompletionRequest {
             model: ModelId::new("test-model").expect("valid model"),
             messages: vec![
@@ -521,7 +498,6 @@ mod tests {
             ],
             temperature: Temperature::new(0.3).expect("valid temp"),
             max_tokens: Some(MaxTokens::new(512).expect("valid max_tokens")),
-            output_format,
             thinking,
             extra_body,
         }
@@ -573,7 +549,7 @@ mod tests {
             Some("secret-token"),
             IdleTimeout::default(),
         );
-        let req = sample_request(ActiveOutputFormat::Lines, ThinkingMode::Default, None);
+        let req = sample_request(ThinkingMode::Default, None);
         let cancel = CancellationToken::new();
         let mut events = Vec::new();
 
@@ -634,7 +610,7 @@ mod tests {
         let fast_timeout =
             IdleTimeout::from_non_zero_millis(NonZeroU128::new(50).expect("50")).expect("valid");
         let client = client_for_url(&format!("http://127.0.0.1:{port}/v1/"), None, fast_timeout);
-        let req = sample_request(ActiveOutputFormat::Lines, ThinkingMode::Default, None);
+        let req = sample_request(ThinkingMode::Default, None);
         let cancel = CancellationToken::new();
 
         let err = client
@@ -667,7 +643,7 @@ mod tests {
             None,
             IdleTimeout::from_secs(30).expect("30s"),
         );
-        let req = sample_request(ActiveOutputFormat::Lines, ThinkingMode::Default, None);
+        let req = sample_request(ThinkingMode::Default, None);
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
 
@@ -721,7 +697,7 @@ mod tests {
             None,
             IdleTimeout::from_secs(5).expect("5s"),
         );
-        let req = sample_request(ActiveOutputFormat::Lines, ThinkingMode::Default, None);
+        let req = sample_request(ThinkingMode::Default, None);
         let cancel = CancellationToken::new();
 
         let err_total = client_total
@@ -830,51 +806,34 @@ mod tests {
         })
         .expect("strata client");
 
-        // ThinkingMode::Default omits all thinking fields.
-        let default_body = ollama.build_chat_request_body(&sample_request(
-            ActiveOutputFormat::Lines,
-            ThinkingMode::Default,
-            None,
-        ));
+        // ThinkingMode::Default omits all thinking fields and response_format.
+        let default_body =
+            ollama.build_chat_request_body(&sample_request(ThinkingMode::Default, None));
         assert!(default_body.get("think").is_none());
         assert!(default_body.get("chat_template_kwargs").is_none());
         assert!(default_body.get("reasoning_effort").is_none());
+        assert!(default_body.get("response_format").is_none());
 
         // Ollama Off -> think: false; Low/Medium/High -> think: "low"/"medium"/"high".
-        let ollama_off = ollama.build_chat_request_body(&sample_request(
-            ActiveOutputFormat::Lines,
-            ThinkingMode::Off,
-            None,
-        ));
+        let ollama_off = ollama.build_chat_request_body(&sample_request(ThinkingMode::Off, None));
         assert_eq!(ollama_off["think"], serde_json::json!(false));
-        let ollama_med = ollama.build_chat_request_body(&sample_request(
-            ActiveOutputFormat::Lines,
-            ThinkingMode::Medium,
-            None,
-        ));
+        let ollama_med =
+            ollama.build_chat_request_body(&sample_request(ThinkingMode::Medium, None));
         assert_eq!(ollama_med["think"], serde_json::json!("medium"));
 
         // LmStudio/Strata/Custom Off -> chat_template_kwargs.enable_thinking=false; Low/High -> reasoning_effort.
-        let lm_off = lmstudio.build_chat_request_body(&sample_request(
-            ActiveOutputFormat::Lines,
-            ThinkingMode::Off,
-            None,
-        ));
+        let lm_off = lmstudio.build_chat_request_body(&sample_request(ThinkingMode::Off, None));
         assert_eq!(
             lm_off["chat_template_kwargs"],
             serde_json::json!({ "enable_thinking": false })
         );
-        let strata_high = strata.build_chat_request_body(&sample_request(
-            ActiveOutputFormat::Lines,
-            ThinkingMode::High,
-            None,
-        ));
+        let strata_high = strata.build_chat_request_body(&sample_request(ThinkingMode::High, None));
         assert_eq!(strata_high["reasoning_effort"], serde_json::json!("high"));
 
         // End-to-end verification against mock server with --base-url lacking trailing `/`,
-        // Preset::Custom, ThinkingMode::Low, JsonSchema, and ExtraBody.
+        // Preset::Custom, ThinkingMode::Low, and ExtraBody.
         let (port, handle) = spawn_single_request_server(|mut socket| async move {
-            let sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"{\\\"items\\\":[{\\\"i\\\":1,\\\"t\\\":\\\"Hola\\\"}]}\"},\"finish_reason\":\"stop\"}]}\ndata: [DONE]\n";
+            let sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"[1] Hola\"},\"finish_reason\":\"stop\"}]}\ndata: [DONE]\n";
             socket.write_all(sse.as_bytes()).await.expect("write");
             let _ = socket.shutdown().await;
         })
@@ -886,11 +845,7 @@ mod tests {
             IdleTimeout::default(),
         );
         let extra = ExtraBody::from_json_str(r#"{"top_p":0.95,"seed":7}"#).expect("extra");
-        let req = sample_request(
-            ActiveOutputFormat::JsonSchema,
-            ThinkingMode::Low,
-            Some(extra),
-        );
+        let req = sample_request(ThinkingMode::Low, Some(extra));
         let cancel = CancellationToken::new();
 
         let resp = client
@@ -909,11 +864,7 @@ mod tests {
         assert_eq!(sent_json["reasoning_effort"], "low");
         assert_eq!(sent_json["top_p"], 0.95);
         assert_eq!(sent_json["seed"], 7);
-        assert_eq!(sent_json["response_format"]["type"], "json_schema");
-        assert_eq!(
-            sent_json["response_format"]["json_schema"]["strict"],
-            serde_json::json!(true)
-        );
+        assert!(sent_json.get("response_format").is_none());
     }
 
     #[tokio::test]
@@ -947,7 +898,7 @@ mod tests {
                 Some("top-secret-key"),
                 IdleTimeout::default(),
             );
-            let req = sample_request(ActiveOutputFormat::Lines, ThinkingMode::Default, None);
+            let req = sample_request(ThinkingMode::Default, None);
             let cancel = CancellationToken::new();
 
             let err = client
@@ -1014,7 +965,7 @@ mod tests {
             Some("auth-should-not-leak"),
             IdleTimeout::default(),
         );
-        let req = sample_request(ActiveOutputFormat::Lines, ThinkingMode::Default, None);
+        let req = sample_request(ThinkingMode::Default, None);
         let cancel = CancellationToken::new();
 
         let err_302 = client_302

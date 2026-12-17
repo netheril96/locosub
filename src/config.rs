@@ -9,8 +9,8 @@ use crate::domain::{
     BatchSize, BilingualConfig, BilingualLineBreaks, BilingualOrder, DEFAULT_BATCH_SIZE,
     DEFAULT_GAP_MS, DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_LOOKAHEAD, DEFAULT_PREV_CONTEXT, DurationMs,
     ExtraBody, IdleTimeout, MAX_CONFIG_FILE_BYTES, MAX_CONTEXT_FILE_BYTES, MaxTokens, ModelId,
-    OutputFormatMode, OutputMode, Preset, SkipStyles, SourceLang, SubtitleFormat, TargetLang,
-    Temperature, ThinkingMode,
+    OutputMode, Preset, SkipStyles, SourceLang, SubtitleFormat, TargetLang, Temperature,
+    ThinkingMode,
 };
 use crate::error::ConfigError;
 use crate::llm::OpenAiClientConfig;
@@ -58,7 +58,6 @@ pub struct FileConfig {
     pub target: Option<TargetLang>,
     pub source: Option<SourceLang>,
     pub encoding: Option<String>,
-    pub format: Option<OutputFormatMode>,
     pub thinking: Option<ThinkingMode>,
     pub temperature: Option<Temperature>,
     pub max_tokens: Option<MaxTokens>,
@@ -203,7 +202,6 @@ pub struct TranslateOverrides {
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub model: Option<String>,
-    pub format: Option<OutputFormatMode>,
     pub thinking: Option<ThinkingMode>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
@@ -390,7 +388,6 @@ pub fn resolve_translate(
             chunk_config: ChunkConfig { batch_size, gap_ms },
             prev_context_count,
             lookahead_count,
-            format_mode: llm_params.format_mode,
             thinking_mode: llm_params.thinking_mode,
             temperature: llm_params.temperature,
             max_tokens: llm_params.max_tokens,
@@ -401,7 +398,6 @@ pub fn resolve_translate(
 }
 
 struct ResolvedLlmParams {
-    format_mode: OutputFormatMode,
     thinking_mode: ThinkingMode,
     temperature: Temperature,
     max_tokens: Option<MaxTokens>,
@@ -412,7 +408,6 @@ fn resolve_llm_params(
     overrides: &TranslateOverrides,
     file_config: &FileConfig,
 ) -> Result<ResolvedLlmParams, ConfigError> {
-    let format_mode = overrides.format.or(file_config.format).unwrap_or_default();
     let thinking_mode = overrides
         .thinking
         .or(file_config.thinking)
@@ -431,7 +426,6 @@ fn resolve_llm_params(
     };
 
     Ok(ResolvedLlmParams {
-        format_mode,
         thinking_mode,
         temperature,
         max_tokens,
@@ -905,7 +899,6 @@ mod tests {
         assert_eq!(resolved.request.lookahead_count, DEFAULT_LOOKAHEAD);
         assert_eq!(resolved.request.chunk_config.gap_ms.get(), DEFAULT_GAP_MS);
         assert_eq!(resolved.request.temperature.get(), DEFAULT_TEMPERATURE);
-        assert_eq!(resolved.request.format_mode, OutputFormatMode::Auto);
         assert_eq!(resolved.request.thinking_mode, ThinkingMode::Default);
         assert_eq!(
             resolved.request.output_targets,
@@ -922,7 +915,6 @@ model = "qwen3"
 target = "French"
 source = "Japanese"
 encoding = "shift_jis"
-format = "lines"
 thinking = "high"
 temperature = 0.7
 max_tokens = 2048
@@ -986,7 +978,6 @@ keep_checkpoint = true
             resolved_cfg.request.explicit_encoding.as_deref(),
             Some("shift_jis")
         );
-        assert_eq!(resolved_cfg.request.format_mode, OutputFormatMode::Lines);
         assert_eq!(resolved_cfg.request.thinking_mode, ThinkingMode::High);
         assert_eq!(resolved_cfg.request.temperature.get(), 0.7);
         assert_eq!(
@@ -1573,5 +1564,20 @@ keep_checkpoint = true
             ),
             Err(ConfigError::MissingExportSelector)
         ));
+    }
+
+    #[test]
+    fn config_toml_rejects_removed_format_field() {
+        let dir = TempDir::new().expect("temp dir");
+        for value in ["lines", "auto", "json-schema"] {
+            let cfg_path = dir.path().join(format!("config-{value}.toml"));
+            fs::write(&cfg_path, format!("format = \"{value}\"\n")).expect("write config");
+            let err = load_file_config(Some(&cfg_path), None)
+                .expect_err("removed format key must fail fast");
+            assert!(
+                matches!(err, ConfigError::ParseToml { .. }),
+                "expected ParseToml for format = {value}, got {err:?}"
+            );
+        }
     }
 }
