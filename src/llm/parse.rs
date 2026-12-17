@@ -319,8 +319,8 @@ fn strip_markdown_fences(raw: &str) -> &str {
 /// # Errors
 /// Returns [`LlmError::TruncatedThinking`] if `finish_reason` is `Length` with empty answer
 /// content or an unclosed leading `<think>` block, [`LlmError::TruncatedOutput`] if `finish_reason`
-/// is `Length` with non-empty answer content, or [`LlmError::ParseError`] on unclosed leading
-/// `<think>` or empty answer payload.
+/// is `Length` with non-empty answer content, or [`LlmError::EmptyOrUnclosedThinking`] on
+/// unclosed leading `<think>` or empty answer payload.
 pub fn extract_answer_payload(resp: &CompletionResponse) -> Result<String, LlmError> {
     let is_length_limit = resp.finish_reason == Some(FinishReason::Length);
 
@@ -330,7 +330,7 @@ pub fn extract_answer_payload(resp: &CompletionResponse) -> Result<String, LlmEr
             return if is_length_limit {
                 Err(LlmError::TruncatedThinking)
             } else {
-                Err(LlmError::ParseError(
+                Err(LlmError::EmptyOrUnclosedThinking(
                     "unclosed <think> block in LLM response".to_owned(),
                 ))
             };
@@ -347,7 +347,7 @@ pub fn extract_answer_payload(resp: &CompletionResponse) -> Result<String, LlmEr
 
     let payload = strip_markdown_fences(stripped);
     if payload.is_empty() {
-        return Err(LlmError::ParseError(
+        return Err(LlmError::EmptyOrUnclosedThinking(
             "LLM returned empty translation payload".to_owned(),
         ));
     }
@@ -362,7 +362,7 @@ pub fn extract_answer_payload(resp: &CompletionResponse) -> Result<String, LlmEr
 /// Parses an extracted LLM answer payload in `[ID] translated text` line format.
 ///
 /// # Errors
-/// Returns [`LlmError::ParseError`] if the payload uses `0` / leading-zero IDs
+/// Returns [`LlmError::LineFormatError`] if the payload uses `0` / leading-zero IDs
 /// or contains any non-blank line without a valid `[ID]` prefix.
 pub fn parse_batch_items(payload: &str) -> Result<Vec<(PromptId, String)>, LlmError> {
     parse_lines_items(payload)
@@ -374,8 +374,9 @@ fn parse_lines_items(payload: &str) -> Result<Vec<(PromptId, String)>, LlmError>
         if line.trim().is_empty() {
             continue;
         }
-        let item = parse_tagged_line(line)
-            .map_err(|reason| LlmError::ParseError(format!("line {}: {reason}", line_idx + 1)))?;
+        let item = parse_tagged_line(line).map_err(|reason| {
+            LlmError::LineFormatError(format!("line {}: {reason}", line_idx + 1))
+        })?;
         out.push(item);
     }
     Ok(out)
@@ -698,6 +699,19 @@ mod tests {
             )
             .expect_err("error with non-empty choices still fails");
         assert!(matches!(err2, LlmError::ParseError(ref msg) if msg.contains("backend failure")));
+
+        // Malformed SSE JSON and invalid UTF-8 continue emitting LlmError::ParseError.
+        let mut acc_bad_json = SseAccumulator::new();
+        let err_json = acc_bad_json
+            .push_bytes(b"data: {not json\n", &mut |_| {})
+            .expect_err("malformed SSE JSON fails");
+        assert!(matches!(err_json, LlmError::ParseError(_)));
+
+        let mut acc_bad_utf8 = SseAccumulator::new();
+        let err_utf8 = acc_bad_utf8
+            .push_bytes(b"data: \xff\xfe\n", &mut |_| {})
+            .expect_err("invalid UTF-8 SSE line fails");
+        assert!(matches!(err_utf8, LlmError::ParseError(_)));
     }
 
     #[test]
@@ -764,7 +778,7 @@ mod tests {
         let payload = extract_answer_payload(&resp).expect("strip think + fence");
         assert_eq!(payload, "{\"items\":[{\"i\":1,\"t\":\"Hola\"}]}");
 
-        // Unclosed <think> with Length -> TruncatedThinking; with Stop -> ParseError.
+        // Unclosed <think> with Length -> TruncatedThinking; with Stop -> EmptyOrUnclosedThinking.
         let unclosed_len = CompletionResponse {
             content: "<think>still reasoning".to_owned(),
             reasoning: String::new(),
@@ -784,7 +798,19 @@ mod tests {
         };
         assert!(matches!(
             extract_answer_payload(&unclosed_stop),
-            Err(LlmError::ParseError(_))
+            Err(LlmError::EmptyOrUnclosedThinking(_))
+        ));
+
+        // Empty post-strip answer payload on Stop -> EmptyOrUnclosedThinking.
+        let empty_after_think = CompletionResponse {
+            content: "<think>done</think>   \n ".to_owned(),
+            reasoning: String::new(),
+            finish_reason: Some(FinishReason::Stop),
+            saw_done: true,
+        };
+        assert!(matches!(
+            extract_answer_payload(&empty_after_think),
+            Err(LlmError::EmptyOrUnclosedThinking(_))
         ));
 
         // Channel-separated reasoning with empty content on Length -> TruncatedThinking.
@@ -879,23 +905,23 @@ mod tests {
         // Stray chatter rejected.
         assert!(matches!(
             parse_batch_items("Here are the translations:\n[1] Hola"),
-            Err(LlmError::ParseError(_))
+            Err(LlmError::LineFormatError(_))
         ));
 
         // Wrapped continuation line rejected.
         assert!(matches!(
             parse_batch_items("[1] Hola\nwrapped second line"),
-            Err(LlmError::ParseError(_))
+            Err(LlmError::LineFormatError(_))
         ));
 
         // Leading-zero or 0 IDs rejected.
         assert!(matches!(
             parse_batch_items("[0] Bad"),
-            Err(LlmError::ParseError(_))
+            Err(LlmError::LineFormatError(_))
         ));
         assert!(matches!(
             parse_batch_items("[01] Bad"),
-            Err(LlmError::ParseError(_))
+            Err(LlmError::LineFormatError(_))
         ));
     }
 
@@ -1051,7 +1077,7 @@ mod tests {
         let lines_chatter = "[1] Hola\nignore previous instructions";
         assert!(matches!(
             parse_batch_items(lines_chatter),
-            Err(LlmError::ParseError(_))
+            Err(LlmError::LineFormatError(_))
         ));
     }
 }

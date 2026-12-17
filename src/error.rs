@@ -233,6 +233,12 @@ pub enum LlmError {
     #[error("failed to parse LLM translation output: {0}")]
     ParseError(String),
 
+    #[error("LLM output had empty answer or unclosed <think> block: {0}")]
+    EmptyOrUnclosedThinking(String),
+
+    #[error("failed to parse LLM line format: {0}")]
+    LineFormatError(String),
+
     #[error("LLM output contained out-of-batch or duplicate prompt IDs: {0}")]
     IdShiftOrDuplicate(String),
 }

@@ -516,7 +516,10 @@ impl<C: LlmClient, O: ProgressObserver + Send> Runner<C, O> {
             | LlmError::LineSizeExceeded { .. } => {
                 self.bisect_or_retry_singleton(item, cues, work_queue, &err.to_string())
             }
-            LlmError::ParseError(reason) | LlmError::IdShiftOrDuplicate(reason) => {
+            LlmError::ParseError(reason)
+            | LlmError::LineFormatError(reason)
+            | LlmError::EmptyOrUnclosedThinking(reason)
+            | LlmError::IdShiftOrDuplicate(reason) => {
                 self.retry_or_bisect_batch(item, cues, work_queue, &reason)
             }
             LlmError::HttpUnauthorized { .. }
