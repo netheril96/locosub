@@ -519,10 +519,13 @@ mod tests {
             .resolve(&FileConfig::default(), no_env)
             .expect("resolve");
         assert_eq!(resolved.client_config.preset, Preset::Ollama);
-        assert_eq!(
-            resolved.request.skip_styles.as_slice(),
-            &["ed", "op", "sign"]
-        );
+        let req = crate::config::finalize_translate_request(
+            &resolved,
+            &resolved.input_path,
+            crate::domain::SubtitleFormat::Ass,
+        )
+        .expect("finalize");
+        assert_eq!(req.skip_styles.as_slice(), &["ed", "op", "sign"]);
 
         // Verify default preset help text, --format removal, and --idle-timeout help text.
         let mut cmd = Cli::command();

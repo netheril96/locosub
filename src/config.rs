@@ -2,14 +2,15 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::domain::{
     BatchSize, BilingualConfig, BilingualLineBreaks, BilingualOrder, DEFAULT_BATCH_SIZE,
     DEFAULT_GAP_MS, DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_LOOKAHEAD, DEFAULT_PREV_CONTEXT, DurationMs,
-    ExtraBody, IdleTimeout, MAX_CONFIG_FILE_BYTES, MAX_CONTEXT_FILE_BYTES, MaxTokens, ModelId,
-    OutputMode, Preset, SkipStyles, SourceLang, SubtitleFormat, TargetLang, Temperature,
+    ExtraBody, IdleTimeout, InputKind, MAX_CONFIG_FILE_BYTES, MAX_CONTEXT_FILE_BYTES, MaxTokens,
+    ModelId, OutputMode, Preset, SkipStyles, SourceLang, SubtitleFormat, TargetLang, Temperature,
     ThinkingMode,
 };
 use crate::error::ConfigError;
@@ -246,24 +247,52 @@ pub struct ModelsOverrides {
     pub idle_timeout: Option<u64>,
 }
 
-/// Fully validated client configuration and pipeline request for `locosub translate`.
+/// Stage-1 validated output mode and optional explicit override paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputPlan {
+    pub output_mode: OutputMode,
+    pub output_override: Option<PathBuf>,
+    pub bilingual_output_override: Option<PathBuf>,
+}
+
+/// Stage-1 validated client configuration and translation parameters for `locosub translate`.
+///
+/// Call [`finalize_translate_request`] once the effective subtitle path and format are known.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedTranslate {
     pub client_config: OpenAiClientConfig,
-    pub request: TranslateRequest,
+    pub input_path: PathBuf,
+    pub input_kind: InputKind,
+    pub explicit_encoding: Option<String>,
+    pub checkpoint_path: PathBuf,
+    pub no_resume: bool,
+    pub keep_checkpoint: bool,
+    pub output_plan: OutputPlan,
+    pub model: Option<ModelId>,
+    pub target: TargetLang,
+    pub source: Option<SourceLang>,
+    pub user_context: Option<String>,
+    pub skip_styles: SkipStyles,
+    pub chunk_config: ChunkConfig,
+    pub prev_context_count: usize,
+    pub lookahead_count: usize,
+    pub thinking_mode: ThinkingMode,
+    pub temperature: Temperature,
+    pub max_tokens: Option<MaxTokens>,
+    pub extra_body: Option<ExtraBody>,
+    pub transport_retry_backoff: Duration,
 }
 
 /// Pre-header validated configuration for `locosub export`.
 ///
-/// Output paths depend on the target language stored inside the checkpoint header when
-/// `--checkpoint` is used; call [`finalize_export_request`] after reading the checkpoint header.
+/// Output paths depend on the subtitle format and the target language stored inside the
+/// checkpoint header; call [`finalize_export_request`] once both are known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedExport {
     pub input_path: PathBuf,
+    pub input_kind: InputKind,
     pub checkpoint_path: PathBuf,
-    pub output_mode: OutputMode,
-    pub output_override: Option<PathBuf>,
-    pub bilingual_output_override: Option<PathBuf>,
+    pub output_plan: OutputPlan,
 }
 
 /// Fully validated client configuration for `locosub models`.
@@ -284,6 +313,7 @@ pub fn resolve_translate(
     env_get: impl Fn(&str) -> Option<String>,
 ) -> Result<ResolvedTranslate, ConfigError> {
     let format = SubtitleFormat::from_path_extension(&overrides.input_path)?;
+    let input_kind = InputKind::Subtitle(format);
 
     let client_config = resolve_client_config(
         overrides.preset,
@@ -350,21 +380,17 @@ pub fn resolve_translate(
         overrides.bilingual_line_breaks,
         file_config,
     );
-
-    let output_targets = derive_and_validate_outputs(
-        &overrides.input_path,
-        format,
-        &target,
+    let output_plan = OutputPlan {
         output_mode,
-        overrides.output,
-        overrides.bilingual_output,
-    )?;
+        output_override: overrides.output,
+        bilingual_output_override: overrides.bilingual_output,
+    };
 
     let checkpoint_path = overrides
         .checkpoint
         .unwrap_or_else(|| default_checkpoint_path(&overrides.input_path, &target));
 
-    validate_paths_and_collisions(&overrides.input_path, &output_targets, &checkpoint_path)?;
+    validate_stage1_paths(&overrides.input_path, &output_plan, &checkpoint_path)?;
 
     let keep_checkpoint = overrides
         .keep_checkpoint
@@ -373,27 +399,69 @@ pub fn resolve_translate(
 
     Ok(ResolvedTranslate {
         client_config,
-        request: TranslateRequest {
-            input_path: overrides.input_path,
-            explicit_encoding,
-            checkpoint_path,
-            no_resume: overrides.no_resume,
-            keep_checkpoint,
-            output_targets,
-            model,
-            target,
-            source,
-            user_context,
-            skip_styles,
-            chunk_config: ChunkConfig { batch_size, gap_ms },
-            prev_context_count,
-            lookahead_count,
-            thinking_mode: llm_params.thinking_mode,
-            temperature: llm_params.temperature,
-            max_tokens: llm_params.max_tokens,
-            extra_body: llm_params.extra_body,
-            transport_retry_backoff: DEFAULT_TRANSPORT_RETRY_BACKOFF,
-        },
+        input_path: overrides.input_path,
+        input_kind,
+        explicit_encoding,
+        checkpoint_path,
+        no_resume: overrides.no_resume,
+        keep_checkpoint,
+        output_plan,
+        model,
+        target,
+        source,
+        user_context,
+        skip_styles,
+        chunk_config: ChunkConfig { batch_size, gap_ms },
+        prev_context_count,
+        lookahead_count,
+        thinking_mode: llm_params.thinking_mode,
+        temperature: llm_params.temperature,
+        max_tokens: llm_params.max_tokens,
+        extra_body: llm_params.extra_body,
+        transport_retry_backoff: DEFAULT_TRANSPORT_RETRY_BACKOFF,
+    })
+}
+
+/// Completes a [`ResolvedTranslate`] into a [`TranslateRequest`] once the effective subtitle
+/// path and [`SubtitleFormat`] are known, deriving default outputs and validating collisions.
+///
+/// # Errors
+/// Returns [`ConfigError`] if `--bilingual-output` is invalid for the output mode, an output
+/// parent directory is missing, or any path collision is detected.
+pub fn finalize_translate_request(
+    resolved: &ResolvedTranslate,
+    effective_subtitle_path: &Path,
+    subtitle_format: SubtitleFormat,
+) -> Result<TranslateRequest, ConfigError> {
+    let output_targets = finalize_output_targets(
+        &resolved.input_path,
+        effective_subtitle_path,
+        subtitle_format,
+        &resolved.target,
+        &resolved.output_plan,
+        &resolved.checkpoint_path,
+    )?;
+
+    Ok(TranslateRequest {
+        input_path: effective_subtitle_path.to_path_buf(),
+        explicit_encoding: resolved.explicit_encoding.clone(),
+        checkpoint_path: resolved.checkpoint_path.clone(),
+        no_resume: resolved.no_resume,
+        keep_checkpoint: resolved.keep_checkpoint,
+        output_targets,
+        model: resolved.model.clone(),
+        target: resolved.target.clone(),
+        source: resolved.source.clone(),
+        user_context: resolved.user_context.clone(),
+        skip_styles: resolved.skip_styles.clone(),
+        chunk_config: resolved.chunk_config,
+        prev_context_count: resolved.prev_context_count,
+        lookahead_count: resolved.lookahead_count,
+        thinking_mode: resolved.thinking_mode,
+        temperature: resolved.temperature,
+        max_tokens: resolved.max_tokens,
+        extra_body: resolved.extra_body.clone(),
+        transport_retry_backoff: resolved.transport_retry_backoff,
     })
 }
 
@@ -461,7 +529,8 @@ pub fn resolve_export(
     overrides: ExportOverrides,
     file_config: &FileConfig,
 ) -> Result<ResolvedExport, ConfigError> {
-    let _format = SubtitleFormat::from_path_extension(&overrides.input_path)?;
+    let format = SubtitleFormat::from_path_extension(&overrides.input_path)?;
+    let input_kind = InputKind::Subtitle(format);
 
     let output_mode = resolve_output_mode(
         overrides.output_mode,
@@ -469,10 +538,11 @@ pub fn resolve_export(
         overrides.bilingual_line_breaks,
         file_config,
     );
-
-    if overrides.bilingual_output.is_some() && !matches!(output_mode, OutputMode::Both(_)) {
-        return Err(ConfigError::InvalidBilingualOutputFlag);
-    }
+    let output_plan = OutputPlan {
+        output_mode,
+        output_override: overrides.output,
+        bilingual_output_override: overrides.bilingual_output,
+    };
 
     let checkpoint_path = match (overrides.checkpoint, overrides.target) {
         (Some(path), None) => path,
@@ -492,27 +562,19 @@ pub fn resolve_export(
         (None, None) => return Err(ConfigError::MissingExportSelector),
     };
 
-    let checkpoint_canon = canonicalize_parent_and_join(&checkpoint_path)?;
-    let input_candidates = canonical_input_candidates(&overrides.input_path);
-    if input_candidates.contains(&checkpoint_canon) {
-        return Err(ConfigError::PathCollision {
-            kind: "checkpoint == input".to_owned(),
-            path: checkpoint_path,
-        });
-    }
+    validate_stage1_paths(&overrides.input_path, &output_plan, &checkpoint_path)?;
 
     Ok(ResolvedExport {
         input_path: overrides.input_path,
+        input_kind,
         checkpoint_path,
-        output_mode,
-        output_override: overrides.output,
-        bilingual_output_override: overrides.bilingual_output,
+        output_plan,
     })
 }
 
-/// Completes a [`ResolvedExport`] into an [`ExportRequest`] once `header_target` has been
-/// loaded from the checkpoint header, deriving output paths and checking parent directories
-/// and path collisions.
+/// Completes a [`ResolvedExport`] into an [`ExportRequest`] once `effective_subtitle_path`,
+/// `subtitle_format`, and `header_target` are known, deriving output paths and checking
+/// parent directories and path collisions.
 ///
 /// # Errors
 /// Returns [`ConfigError`] if `--bilingual-output` is invalid for the output mode, an output
@@ -520,26 +582,21 @@ pub fn resolve_export(
 /// `checkpoint == input`, `checkpoint == output`) is detected.
 pub fn finalize_export_request(
     resolved: &ResolvedExport,
+    effective_subtitle_path: &Path,
+    subtitle_format: SubtitleFormat,
     header_target: &TargetLang,
 ) -> Result<ExportRequest, ConfigError> {
-    let format = SubtitleFormat::from_path_extension(&resolved.input_path)?;
-    let output_targets = derive_and_validate_outputs(
+    let output_targets = finalize_output_targets(
         &resolved.input_path,
-        format,
+        effective_subtitle_path,
+        subtitle_format,
         header_target,
-        resolved.output_mode,
-        resolved.output_override.clone(),
-        resolved.bilingual_output_override.clone(),
-    )?;
-
-    validate_paths_and_collisions(
-        &resolved.input_path,
-        &output_targets,
+        &resolved.output_plan,
         &resolved.checkpoint_path,
     )?;
 
     Ok(ExportRequest {
-        input_path: resolved.input_path.clone(),
+        input_path: effective_subtitle_path.to_path_buf(),
         checkpoint_path: resolved.checkpoint_path.clone(),
         output_targets,
     })
@@ -776,12 +833,124 @@ fn canonical_input_candidates(input_path: &Path) -> Vec<PathBuf> {
     candidates
 }
 
-fn validate_paths_and_collisions(
+fn validate_stage1_paths(
     input_path: &Path,
+    output_plan: &OutputPlan,
+    checkpoint_path: &Path,
+) -> Result<(), ConfigError> {
+    if output_plan.bilingual_output_override.is_some()
+        && !matches!(output_plan.output_mode, OutputMode::Both(_))
+    {
+        return Err(ConfigError::InvalidBilingualOutputFlag);
+    }
+
+    let input_candidates = canonical_input_candidates(input_path);
+    let checkpoint_canon = canonicalize_parent_and_join(checkpoint_path)?;
+    if input_candidates.contains(&checkpoint_canon) {
+        return Err(ConfigError::PathCollision {
+            kind: "checkpoint == input".to_owned(),
+            path: checkpoint_path.to_path_buf(),
+        });
+    }
+
+    let out_canon = output_plan
+        .output_override
+        .as_deref()
+        .map(canonicalize_parent_and_join)
+        .transpose()?;
+    if let (Some(path), Some(canon)) = (output_plan.output_override.as_deref(), out_canon.as_ref())
+    {
+        if input_candidates.contains(canon) {
+            return Err(ConfigError::PathCollision {
+                kind: "output == input".to_owned(),
+                path: path.to_path_buf(),
+            });
+        }
+        if *canon == checkpoint_canon {
+            return Err(ConfigError::PathCollision {
+                kind: "checkpoint == output".to_owned(),
+                path: checkpoint_path.to_path_buf(),
+            });
+        }
+    }
+
+    let bi_canon = output_plan
+        .bilingual_output_override
+        .as_deref()
+        .map(canonicalize_parent_and_join)
+        .transpose()?;
+    if let (Some(path), Some(canon)) = (
+        output_plan.bilingual_output_override.as_deref(),
+        bi_canon.as_ref(),
+    ) {
+        if input_candidates.contains(canon) {
+            return Err(ConfigError::PathCollision {
+                kind: "output == input".to_owned(),
+                path: path.to_path_buf(),
+            });
+        }
+        if *canon == checkpoint_canon {
+            return Err(ConfigError::PathCollision {
+                kind: "checkpoint == output".to_owned(),
+                path: checkpoint_path.to_path_buf(),
+            });
+        }
+    }
+
+    if let (Some(out_c), Some(bi_c), Some(out_path)) =
+        (out_canon, bi_canon, output_plan.output_override.as_deref())
+        && out_c == bi_c
+    {
+        return Err(ConfigError::PathCollision {
+            kind: "replace == bilingual".to_owned(),
+            path: out_path.to_path_buf(),
+        });
+    }
+
+    Ok(())
+}
+
+fn finalize_output_targets(
+    original_input_path: &Path,
+    effective_subtitle_path: &Path,
+    subtitle_format: SubtitleFormat,
+    target: &TargetLang,
+    output_plan: &OutputPlan,
+    checkpoint_path: &Path,
+) -> Result<OutputTargets, ConfigError> {
+    let output_targets = derive_and_validate_outputs(
+        original_input_path,
+        subtitle_format,
+        target,
+        output_plan.output_mode,
+        output_plan.output_override.clone(),
+        output_plan.bilingual_output_override.clone(),
+    )?;
+
+    validate_paths_and_collisions(
+        original_input_path,
+        effective_subtitle_path,
+        &output_targets,
+        checkpoint_path,
+    )?;
+
+    Ok(output_targets)
+}
+
+fn validate_paths_and_collisions(
+    original_input_path: &Path,
+    effective_subtitle_path: &Path,
     output_targets: &OutputTargets,
     checkpoint_path: &Path,
 ) -> Result<(), ConfigError> {
-    let input_candidates = canonical_input_candidates(input_path);
+    let mut input_candidates = canonical_input_candidates(original_input_path);
+    if effective_subtitle_path != original_input_path {
+        for candidate in canonical_input_candidates(effective_subtitle_path) {
+            if !input_candidates.contains(&candidate) {
+                input_candidates.push(candidate);
+            }
+        }
+    }
     let checkpoint_canon = canonicalize_parent_and_join(checkpoint_path)?;
 
     if input_candidates.contains(&checkpoint_canon) {
@@ -872,6 +1041,15 @@ mod tests {
         }
     }
 
+    fn finalize_subtitle_translate(
+        resolved: &ResolvedTranslate,
+    ) -> Result<TranslateRequest, ConfigError> {
+        let InputKind::Subtitle(format) = resolved.input_kind else {
+            panic!("expected subtitle InputKind");
+        };
+        finalize_translate_request(resolved, &resolved.input_path, format)
+    }
+
     #[test]
     fn defaults_apply_when_config_is_empty() {
         let dir = TempDir::new().expect("temp dir");
@@ -884,6 +1062,7 @@ mod tests {
             no_env,
         )
         .expect("defaults resolve");
+        let request = finalize_subtitle_translate(&resolved).expect("finalize");
 
         assert_eq!(PresetChoice::default(), PresetChoice::Strata);
         assert_eq!(resolved.client_config.preset, Preset::Strata);
@@ -896,20 +1075,17 @@ mod tests {
             resolved.client_config.idle_timeout.as_duration(),
             std::time::Duration::from_secs(300)
         );
+        assert_eq!(request.chunk_config.batch_size.get(), DEFAULT_BATCH_SIZE);
+        assert_eq!(request.prev_context_count, DEFAULT_PREV_CONTEXT);
+        assert_eq!(request.lookahead_count, DEFAULT_LOOKAHEAD);
+        assert_eq!(request.chunk_config.gap_ms.get(), DEFAULT_GAP_MS);
+        assert_eq!(request.temperature.get(), DEFAULT_TEMPERATURE);
+        assert_eq!(request.thinking_mode, ThinkingMode::Default);
         assert_eq!(
-            resolved.request.chunk_config.batch_size.get(),
-            DEFAULT_BATCH_SIZE
-        );
-        assert_eq!(resolved.request.prev_context_count, DEFAULT_PREV_CONTEXT);
-        assert_eq!(resolved.request.lookahead_count, DEFAULT_LOOKAHEAD);
-        assert_eq!(resolved.request.chunk_config.gap_ms.get(), DEFAULT_GAP_MS);
-        assert_eq!(resolved.request.temperature.get(), DEFAULT_TEMPERATURE);
-        assert_eq!(resolved.request.thinking_mode, ThinkingMode::Default);
-        assert_eq!(
-            resolved.request.output_targets,
+            request.output_targets,
             OutputTargets::Replace(dir.path().join("ep01.spanish.srt"))
         );
-        assert!(!resolved.request.keep_checkpoint);
+        assert!(!request.keep_checkpoint);
     }
 
     fn load_sample_file_config(dir: &Path) -> FileConfig {
@@ -956,6 +1132,7 @@ keep_checkpoint = true
             no_env,
         )
         .expect("config resolve");
+        let req_cfg = finalize_subtitle_translate(&resolved_cfg).expect("finalize");
 
         assert_eq!(resolved_cfg.client_config.preset, Preset::Ollama);
         assert_eq!(
@@ -970,41 +1147,31 @@ keep_checkpoint = true
             resolved_cfg.client_config.idle_timeout.as_duration(),
             std::time::Duration::from_secs(600)
         );
+        assert_eq!(req_cfg.model.as_ref().map(ModelId::as_str), Some("qwen3"));
+        assert_eq!(req_cfg.target.as_str(), "French");
         assert_eq!(
-            resolved_cfg.request.model.as_ref().map(ModelId::as_str),
-            Some("qwen3")
-        );
-        assert_eq!(resolved_cfg.request.target.as_str(), "French");
-        assert_eq!(
-            resolved_cfg.request.source.as_ref().map(SourceLang::as_str),
+            req_cfg.source.as_ref().map(SourceLang::as_str),
             Some("Japanese")
         );
+        assert_eq!(req_cfg.explicit_encoding.as_deref(), Some("shift_jis"));
+        assert_eq!(req_cfg.thinking_mode, ThinkingMode::High);
+        assert_eq!(req_cfg.temperature.get(), 0.7);
+        assert_eq!(req_cfg.max_tokens.map(MaxTokens::get), Some(2048));
         assert_eq!(
-            resolved_cfg.request.explicit_encoding.as_deref(),
-            Some("shift_jis")
-        );
-        assert_eq!(resolved_cfg.request.thinking_mode, ThinkingMode::High);
-        assert_eq!(resolved_cfg.request.temperature.get(), 0.7);
-        assert_eq!(
-            resolved_cfg.request.max_tokens.map(MaxTokens::get),
-            Some(2048)
-        );
-        assert_eq!(
-            resolved_cfg
-                .request
+            req_cfg
                 .extra_body
                 .as_ref()
                 .and_then(|e| e.as_map().get("seed")),
             Some(&serde_json::json!(7))
         );
-        assert_eq!(resolved_cfg.request.chunk_config.batch_size.get(), 12);
-        assert_eq!(resolved_cfg.request.prev_context_count, 2);
-        assert_eq!(resolved_cfg.request.lookahead_count, 1);
-        assert_eq!(resolved_cfg.request.chunk_config.gap_ms.get(), 1200);
-        assert_eq!(resolved_cfg.request.skip_styles.as_slice(), &["ed", "op"]);
-        assert!(resolved_cfg.request.keep_checkpoint);
+        assert_eq!(req_cfg.chunk_config.batch_size.get(), 12);
+        assert_eq!(req_cfg.prev_context_count, 2);
+        assert_eq!(req_cfg.lookahead_count, 1);
+        assert_eq!(req_cfg.chunk_config.gap_ms.get(), 1200);
+        assert_eq!(req_cfg.skip_styles.as_slice(), &["ed", "op"]);
+        assert!(req_cfg.keep_checkpoint);
         assert_eq!(
-            resolved_cfg.request.output_targets,
+            req_cfg.output_targets,
             OutputTargets::Both {
                 replace: dir.path().join("ep01.french.srt"),
                 bilingual: dir.path().join("ep01.french.bi.srt"),
@@ -1101,6 +1268,7 @@ keep_checkpoint = true
             map_env(&[(API_KEY_ENV_VAR, "env-key")]),
         )
         .expect("cli resolve");
+        let req_cli = finalize_subtitle_translate(&resolved_cli).expect("finalize cli");
         assert_eq!(resolved_cli.client_config.preset, Preset::Strata);
         assert_eq!(
             resolved_cli
@@ -1114,11 +1282,11 @@ keep_checkpoint = true
             resolved_cli.client_config.idle_timeout.as_duration(),
             std::time::Duration::from_secs(45)
         );
-        assert_eq!(resolved_cli.request.target.as_str(), "German");
-        assert_eq!(resolved_cli.request.chunk_config.batch_size.get(), 5);
-        assert_eq!(resolved_cli.request.temperature.get(), 0.1);
+        assert_eq!(req_cli.target.as_str(), "German");
+        assert_eq!(req_cli.chunk_config.batch_size.get(), 5);
+        assert_eq!(req_cli.temperature.get(), 0.1);
         assert_eq!(
-            resolved_cli.request.output_targets,
+            req_cli.output_targets,
             OutputTargets::Replace(dir.path().join("ep01.german.srt"))
         );
 
@@ -1240,12 +1408,13 @@ keep_checkpoint = true
             no_env,
         )
         .expect("replace");
+        let req1 = finalize_subtitle_translate(&r1).expect("finalize r1");
         assert_eq!(
-            r1.request.output_targets,
+            req1.output_targets,
             OutputTargets::Replace(dir.path().join("ep 01.japanese.ass"))
         );
         assert_eq!(
-            r1.request.checkpoint_path,
+            req1.checkpoint_path,
             dir.path().join("ep 01.ass.japanese.locosub.jsonl")
         );
 
@@ -1253,15 +1422,16 @@ keep_checkpoint = true
         let mut o2 = base_translate(ass_input.clone(), "日本語");
         o2.output_mode = Some(OutputModeChoice::Bilingual);
         let r2 = resolve_translate(o2, &FileConfig::default(), no_env).expect("bilingual");
+        let req2 = finalize_subtitle_translate(&r2).expect("finalize r2");
         assert_eq!(
-            r2.request.output_targets,
+            req2.output_targets,
             OutputTargets::Bilingual {
                 path: dir.path().join("ep 01.日本語.bi.ass"),
                 config: BilingualConfig::default(),
             }
         );
         assert_eq!(
-            r2.request.checkpoint_path,
+            req2.checkpoint_path,
             dir.path().join("ep 01.ass.日本語.locosub.jsonl")
         );
 
@@ -1272,12 +1442,13 @@ keep_checkpoint = true
             no_env,
         )
         .expect("symbol fallback");
+        let req_sym = finalize_subtitle_translate(&r_sym).expect("finalize r_sym");
         assert_eq!(
-            r_sym.request.output_targets,
+            req_sym.output_targets,
             OutputTargets::Replace(dir.path().join("ep 01.translated.ass"))
         );
         assert_eq!(
-            r_sym.request.checkpoint_path,
+            req_sym.checkpoint_path,
             dir.path().join("ep 01.ass.translated.locosub.jsonl")
         );
 
@@ -1286,8 +1457,9 @@ keep_checkpoint = true
         o3.output_mode = Some(OutputModeChoice::Both);
         o3.output = Some(out_dir.join("ep01.ass"));
         let r3 = resolve_translate(o3, &FileConfig::default(), no_env).expect("both with -o");
+        let req3 = finalize_subtitle_translate(&r3).expect("finalize r3");
         assert_eq!(
-            r3.request.output_targets,
+            req3.output_targets,
             OutputTargets::Both {
                 replace: out_dir.join("ep01.ass"),
                 bilingual: out_dir.join("ep01.bi.ass"),
@@ -1301,8 +1473,9 @@ keep_checkpoint = true
         o4.output = Some(out_dir.join("rep.ass"));
         o4.bilingual_output = Some(out_dir.join("bi.ass"));
         let r4 = resolve_translate(o4, &FileConfig::default(), no_env).expect("both custom");
+        let req4 = finalize_subtitle_translate(&r4).expect("finalize r4");
         assert_eq!(
-            r4.request.output_targets,
+            req4.output_targets,
             OutputTargets::Both {
                 replace: out_dir.join("rep.ass"),
                 bilingual: out_dir.join("bi.ass"),
@@ -1534,8 +1707,13 @@ keep_checkpoint = true
             &FileConfig::default(),
         )
         .expect("export resolve");
-        let finalized =
-            finalize_export_request(&resolved_cp, &header_target).expect("finalize export");
+        let finalized = finalize_export_request(
+            &resolved_cp,
+            &resolved_cp.input_path,
+            SubtitleFormat::Ass,
+            &header_target,
+        )
+        .expect("finalize export");
         assert_eq!(finalized.checkpoint_path, cp_path);
         assert_eq!(
             finalized.output_targets,
@@ -1602,5 +1780,80 @@ keep_checkpoint = true
                 "expected ParseToml for format = {value}, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn stage2_finalization_with_distinct_effective_subtitle_path_and_collisions() {
+        let dir = TempDir::new().expect("temp dir");
+        let original = dir.path().join("My.Movie.srt");
+        let temp_sub = dir.path().join(".locosub-extract-123.ass");
+        fs::write(&original, "stub").expect("write original");
+        fs::write(&temp_sub, "stub").expect("write temp");
+
+        let mut overrides = base_translate(original.clone(), "zh-CN");
+        overrides.output_mode = Some(OutputModeChoice::Both);
+        let resolved =
+            resolve_translate(overrides, &FileConfig::default(), no_env).expect("stage 1");
+
+        let finalized =
+            finalize_translate_request(&resolved, &temp_sub, SubtitleFormat::Ass).expect("stage 2");
+        assert_eq!(finalized.input_path, temp_sub);
+        assert_eq!(
+            finalized.checkpoint_path,
+            dir.path().join("My.Movie.srt.zh-cn.locosub.jsonl")
+        );
+        assert_eq!(
+            finalized.output_targets,
+            OutputTargets::Both {
+                replace: dir.path().join("My.Movie.zh-cn.ass"),
+                bilingual: dir.path().join("My.Movie.zh-cn.bi.ass"),
+                config: BilingualConfig::default(),
+            }
+        );
+
+        // Stage-2 collision when -o points to effective_subtitle_path.
+        let mut out_temp_overrides = base_translate(original.clone(), "zh-CN");
+        out_temp_overrides.output = Some(temp_sub.clone());
+        let resolved_out_temp =
+            resolve_translate(out_temp_overrides, &FileConfig::default(), no_env).expect("stage 1");
+        assert!(matches!(
+            finalize_translate_request(&resolved_out_temp, &temp_sub, SubtitleFormat::Ass),
+            Err(ConfigError::PathCollision { ref kind, .. }) if kind == "output == input"
+        ));
+
+        // Stage-2 collision when --checkpoint points to effective_subtitle_path.
+        let mut cp_temp_overrides = base_translate(original.clone(), "zh-CN");
+        cp_temp_overrides.checkpoint = Some(temp_sub.clone());
+        let resolved_cp_temp =
+            resolve_translate(cp_temp_overrides, &FileConfig::default(), no_env).expect("stage 1");
+        assert!(matches!(
+            finalize_translate_request(&resolved_cp_temp, &temp_sub, SubtitleFormat::Ass),
+            Err(ConfigError::PathCollision { ref kind, .. }) if kind == "checkpoint == input"
+        ));
+
+        // Export Stage 2 uses resolved.input_path stem + effective subtitle format.
+        let target = TargetLang::new("zh-CN").expect("valid target");
+        let resolved_exp = resolve_export(
+            ExportOverrides {
+                input_path: original,
+                target: Some("zh-CN".to_owned()),
+                output_mode: Some(OutputModeChoice::Both),
+                ..ExportOverrides::default()
+            },
+            &FileConfig::default(),
+        )
+        .expect("export stage 1");
+        let finalized_exp =
+            finalize_export_request(&resolved_exp, &temp_sub, SubtitleFormat::Ass, &target)
+                .expect("export stage 2");
+        assert_eq!(finalized_exp.input_path, temp_sub);
+        assert_eq!(
+            finalized_exp.output_targets,
+            OutputTargets::Both {
+                replace: dir.path().join("My.Movie.zh-cn.ass"),
+                bilingual: dir.path().join("My.Movie.zh-cn.bi.ass"),
+                config: BilingualConfig::default(),
+            }
+        );
     }
 }
