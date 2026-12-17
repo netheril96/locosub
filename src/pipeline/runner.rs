@@ -13,7 +13,7 @@ use crate::domain::{
     Temperature, ThinkingMode,
 };
 use crate::error::{LlmError, PipelineError, SubtitleError};
-use crate::llm::parse::{self, SalvageResult};
+use crate::llm::parse::{self, GuidanceHint, SalvageResult};
 use crate::llm::{CompletionRequest, CompletionResponse, LlmClient};
 use crate::media::{ExtractedSubtitle, SubtitleExtractor};
 use crate::pipeline::ProgressObserver;
@@ -203,10 +203,17 @@ pub async fn prepare_export_input(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScopedHint {
+    cue_index: Option<CueIndex>,
+    hint: GuidanceHint,
+}
+
 #[derive(Debug, Clone)]
 struct WorkItem {
     span: Range<usize>,
     retries_left: u8,
+    hints: Vec<ScopedHint>,
 }
 
 struct SessionState {
@@ -311,6 +318,7 @@ impl<C: LlmClient, O: ProgressObserver + Send> Runner<C, O> {
                 .map(|span| WorkItem {
                     span,
                     retries_left: MAX_RETRIES,
+                    hints: Vec::new(),
                 })
                 .collect();
 
@@ -401,13 +409,17 @@ impl<C: LlmClient, O: ProgressObserver + Send> Runner<C, O> {
         while let Some(item) = work_queue.pop_front() {
             ensure_not_cancelled(cancel)?;
 
+            let guidance: Vec<GuidanceHint> = match req.retry_guidance {
+                RetryGuidance::Enabled => item.hints.iter().map(|s| s.hint.clone()).collect(),
+                RetryGuidance::Disabled => Vec::new(),
+            };
             let user_prompt = prompt::build_user_prompt(
                 cues,
                 item.span.clone(),
                 translations,
                 prompt_config,
                 format,
-                &[],
+                &guidance,
             );
             let completion_req = CompletionRequest {
                 model: model.clone(),
@@ -450,6 +462,7 @@ impl<C: LlmClient, O: ProgressObserver + Send> Runner<C, O> {
                         err,
                         item,
                         cues,
+                        req.retry_guidance,
                         work_queue,
                         req.transport_retry_backoff,
                         cancel,
@@ -464,6 +477,7 @@ impl<C: LlmClient, O: ProgressObserver + Send> Runner<C, O> {
                 item,
                 format,
                 cues,
+                req.retry_guidance,
                 checkpoint,
                 translations,
                 completed_indices,
@@ -474,11 +488,13 @@ impl<C: LlmClient, O: ProgressObserver + Send> Runner<C, O> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_llm_error(
         &mut self,
         err: LlmError,
         item: WorkItem,
         cues: &[TranslatableCue],
+        retry_guidance: RetryGuidance,
         work_queue: &mut VecDeque<WorkItem>,
         backoff: Duration,
         cancel: &CancellationToken,
@@ -505,6 +521,7 @@ impl<C: LlmClient, O: ProgressObserver + Send> Runner<C, O> {
                     work_queue.push_front(WorkItem {
                         span: item.span,
                         retries_left: item.retries_left - 1,
+                        hints: item.hints,
                     });
                     Ok(())
                 } else {
@@ -515,13 +532,22 @@ impl<C: LlmClient, O: ProgressObserver + Send> Runner<C, O> {
             | LlmError::TruncatedOutput
             | LlmError::ResponseSizeExceeded { .. }
             | LlmError::LineSizeExceeded { .. } => {
-                self.bisect_or_retry_singleton(item, cues, work_queue, &err.to_string())
+                let extra = extra_batch_hints(classify_llm_error_hint(&err), retry_guidance);
+                self.bisect_or_retry_singleton(
+                    item,
+                    cues,
+                    work_queue,
+                    &err.to_string(),
+                    &extra,
+                    retry_guidance,
+                )
             }
-            LlmError::ParseError(reason)
-            | LlmError::LineFormatError(reason)
-            | LlmError::EmptyOrUnclosedThinking(reason)
-            | LlmError::IdShiftOrDuplicate(reason) => {
-                self.retry_or_bisect_batch(item, cues, work_queue, &reason)
+            LlmError::ParseError(ref reason)
+            | LlmError::LineFormatError(ref reason)
+            | LlmError::EmptyOrUnclosedThinking(ref reason)
+            | LlmError::IdShiftOrDuplicate(ref reason) => {
+                let extra = extra_batch_hints(classify_llm_error_hint(&err), retry_guidance);
+                self.retry_or_bisect_batch(item, cues, work_queue, reason, &extra, retry_guidance)
             }
             LlmError::HttpUnauthorized { .. }
             | LlmError::HttpNotFound { .. }
@@ -536,6 +562,7 @@ impl<C: LlmClient, O: ProgressObserver + Send> Runner<C, O> {
         item: WorkItem,
         format: SubtitleFormat,
         cues: &[TranslatableCue],
+        retry_guidance: RetryGuidance,
         checkpoint: &mut JsonlCheckpoint,
         translations: &mut HashMap<CueIndex, String>,
         completed_indices: &mut HashSet<CueIndex>,
@@ -544,17 +571,41 @@ impl<C: LlmClient, O: ProgressObserver + Send> Runner<C, O> {
         let payload = match parse::extract_answer_payload(response) {
             Ok(payload) => payload,
             Err(err @ (LlmError::TruncatedThinking | LlmError::TruncatedOutput)) => {
-                return self.bisect_or_retry_singleton(item, cues, work_queue, &err.to_string());
+                let extra = extra_batch_hints(classify_llm_error_hint(&err), retry_guidance);
+                return self.bisect_or_retry_singleton(
+                    item,
+                    cues,
+                    work_queue,
+                    &err.to_string(),
+                    &extra,
+                    retry_guidance,
+                );
             }
             Err(err) => {
-                return self.retry_or_bisect_batch(item, cues, work_queue, &err.to_string());
+                let extra = extra_batch_hints(classify_llm_error_hint(&err), retry_guidance);
+                return self.retry_or_bisect_batch(
+                    item,
+                    cues,
+                    work_queue,
+                    &err.to_string(),
+                    &extra,
+                    retry_guidance,
+                );
             }
         };
 
         let parsed_items = match parse::parse_batch_items(&payload) {
             Ok(items) => items,
             Err(err) => {
-                return self.retry_or_bisect_batch(item, cues, work_queue, &err.to_string());
+                let extra = extra_batch_hints(classify_llm_error_hint(&err), retry_guidance);
+                return self.retry_or_bisect_batch(
+                    item,
+                    cues,
+                    work_queue,
+                    &err.to_string(),
+                    &extra,
+                    retry_guidance,
+                );
             }
         };
 
@@ -562,19 +613,36 @@ impl<C: LlmClient, O: ProgressObserver + Send> Runner<C, O> {
         let salvage = match parse::validate_and_salvage(&batch_refs, parsed_items, format) {
             Ok(salvage) => salvage,
             Err(err) => {
-                return self.retry_or_bisect_batch(item, cues, work_queue, &err.to_string());
+                let extra = extra_batch_hints(classify_llm_error_hint(&err), retry_guidance);
+                return self.retry_or_bisect_batch(
+                    item,
+                    cues,
+                    work_queue,
+                    &err.to_string(),
+                    &extra,
+                    retry_guidance,
+                );
             }
         };
 
         if salvage.valid.is_empty() {
             let reason = summarize_failure(&salvage);
-            return self.retry_or_bisect_batch(item, cues, work_queue, &reason);
+            let extra = salvage_failure_hints(&salvage, retry_guidance);
+            return self.retry_or_bisect_batch(
+                item,
+                cues,
+                work_queue,
+                &reason,
+                &extra,
+                retry_guidance,
+            );
         }
 
         persist_and_enqueue_remaining(
-            salvage,
-            item.span,
+            &salvage,
+            item,
             cues,
+            retry_guidance,
             checkpoint,
             translations,
             completed_indices,
@@ -589,13 +657,22 @@ impl<C: LlmClient, O: ProgressObserver + Send> Runner<C, O> {
         cues: &[TranslatableCue],
         work_queue: &mut VecDeque<WorkItem>,
         reason: &str,
+        extra: &[ScopedHint],
+        retry_guidance: RetryGuidance,
     ) -> Result<(), PipelineError> {
         if item.span.len() > 1 {
             self.observer.on_warning(&format!(
                 "splitting batch of {} cues after {reason}",
                 item.span.len()
             ));
-            enqueue_bisect(item.span, work_queue);
+            enqueue_bisect(
+                item.span,
+                cues,
+                &item.hints,
+                extra,
+                retry_guidance,
+                work_queue,
+            );
             return Ok(());
         }
 
@@ -604,9 +681,12 @@ impl<C: LlmClient, O: ProgressObserver + Send> Runner<C, O> {
                 "retrying cue {} after {reason} ({} attempt(s) left)",
                 cues[item.span.start].prompt_id, item.retries_left
             ));
+            let hints =
+                update_hints_for_retry(&item.hints, extra, &item.span, cues, retry_guidance);
             work_queue.push_front(WorkItem {
                 span: item.span,
                 retries_left: item.retries_left - 1,
+                hints,
             });
             return Ok(());
         }
@@ -623,6 +703,8 @@ impl<C: LlmClient, O: ProgressObserver + Send> Runner<C, O> {
         cues: &[TranslatableCue],
         work_queue: &mut VecDeque<WorkItem>,
         reason: &str,
+        extra: &[ScopedHint],
+        retry_guidance: RetryGuidance,
     ) -> Result<(), PipelineError> {
         if item.retries_left > 0 {
             self.observer.on_warning(&format!(
@@ -630,9 +712,12 @@ impl<C: LlmClient, O: ProgressObserver + Send> Runner<C, O> {
                 item.span.len(),
                 item.retries_left
             ));
+            let hints =
+                update_hints_for_retry(&item.hints, extra, &item.span, cues, retry_guidance);
             work_queue.push_front(WorkItem {
                 span: item.span,
                 retries_left: item.retries_left - 1,
+                hints,
             });
             return Ok(());
         }
@@ -642,7 +727,14 @@ impl<C: LlmClient, O: ProgressObserver + Send> Runner<C, O> {
                 "bisecting batch of {} cues after exhausting retries ({reason})",
                 item.span.len()
             ));
-            enqueue_bisect(item.span, work_queue);
+            enqueue_bisect(
+                item.span,
+                cues,
+                &item.hints,
+                extra,
+                retry_guidance,
+                work_queue,
+            );
             return Ok(());
         }
 
@@ -730,15 +822,18 @@ fn try_capability_fallback(
 
 #[allow(clippy::too_many_arguments)]
 fn persist_and_enqueue_remaining(
-    salvage: SalvageResult,
-    span: Range<usize>,
+    salvage: &SalvageResult,
+    item: WorkItem,
     cues: &[TranslatableCue],
+    retry_guidance: RetryGuidance,
     checkpoint: &mut JsonlCheckpoint,
     translations: &mut HashMap<CueIndex, String>,
     completed_indices: &mut HashSet<CueIndex>,
     work_queue: &mut VecDeque<WorkItem>,
     observer: &mut impl ProgressObserver,
 ) -> Result<(), PipelineError> {
+    let span = item.span;
+    let existing_hints = item.hints;
     let span_hashes: HashMap<CueIndex, &Sha256Hex> = cues[span.clone()]
         .iter()
         .map(|c| (c.cue_index, &c.raw_sha256))
@@ -759,9 +854,9 @@ fn persist_and_enqueue_remaining(
     checkpoint.append_cues(&entries)?;
 
     let newly_completed = salvage.valid.len();
-    for valid in salvage.valid {
+    for valid in &salvage.valid {
         completed_indices.insert(valid.cue_index);
-        translations.insert(valid.cue_index, valid.restored_text);
+        translations.insert(valid.cue_index, valid.restored_text.clone());
     }
 
     observer.on_batch_done(newly_completed, translations.len(), cues.len());
@@ -771,11 +866,15 @@ fn persist_and_enqueue_remaining(
             "partially salvaged {newly_completed} cue(s); {} cue(s) failed validation and will be retried",
             salvage.failed_ids.len()
         ));
+        let extra = salvage_failure_hints(salvage, retry_guidance);
         let subspans = chunker::contiguous_subspans(span, completed_indices, cues);
         for subspan in subspans.into_iter().rev() {
+            let hints =
+                update_hints_for_retry(&existing_hints, &extra, &subspan, cues, retry_guidance);
             work_queue.push_front(WorkItem {
                 span: subspan,
                 retries_left: MAX_RETRIES,
+                hints,
             });
         }
     }
@@ -783,16 +882,118 @@ fn persist_and_enqueue_remaining(
     Ok(())
 }
 
-fn enqueue_bisect(span: Range<usize>, work_queue: &mut VecDeque<WorkItem>) {
+fn enqueue_bisect(
+    span: Range<usize>,
+    cues: &[TranslatableCue],
+    existing: &[ScopedHint],
+    extra: &[ScopedHint],
+    retry_guidance: RetryGuidance,
+    work_queue: &mut VecDeque<WorkItem>,
+) {
     let mid = span.start + span.len() / 2;
+    let right_span = mid..span.end;
+    let left_span = span.start..mid;
+    let right_hints = update_hints_for_retry(existing, extra, &right_span, cues, retry_guidance);
+    let left_hints = update_hints_for_retry(existing, extra, &left_span, cues, retry_guidance);
     work_queue.push_front(WorkItem {
-        span: mid..span.end,
+        span: right_span,
         retries_left: MAX_RETRIES,
+        hints: right_hints,
     });
     work_queue.push_front(WorkItem {
-        span: span.start..mid,
+        span: left_span,
         retries_left: MAX_RETRIES,
+        hints: left_hints,
     });
+}
+
+fn classify_llm_error_hint(err: &LlmError) -> Option<GuidanceHint> {
+    match err {
+        LlmError::LineFormatError(_) => Some(GuidanceHint::LineFormat),
+        LlmError::EmptyOrUnclosedThinking(_) => Some(GuidanceHint::EmptyOrUnclosedThinking),
+        LlmError::TruncatedThinking => Some(GuidanceHint::TruncatedThinking),
+        LlmError::TruncatedOutput => Some(GuidanceHint::TruncatedOutput),
+        LlmError::ResponseSizeExceeded { .. } | LlmError::LineSizeExceeded { .. } => {
+            Some(GuidanceHint::SizeExceeded)
+        }
+        LlmError::IdShiftOrDuplicate(_) => Some(GuidanceHint::StrictIdAlignment),
+        LlmError::Cancelled
+        | LlmError::IdleTimeout(_)
+        | LlmError::IncompleteStream
+        | LlmError::Network(_)
+        | LlmError::HttpUnauthorized { .. }
+        | LlmError::HttpNotFound { .. }
+        | LlmError::HttpRejected { .. }
+        | LlmError::HttpRateLimited { .. }
+        | LlmError::HttpServer { .. }
+        | LlmError::ParseError(_) => None,
+    }
+}
+
+fn extra_batch_hints(hint: Option<GuidanceHint>, retry_guidance: RetryGuidance) -> Vec<ScopedHint> {
+    match (retry_guidance, hint) {
+        (RetryGuidance::Enabled, Some(hint)) => vec![ScopedHint {
+            cue_index: None,
+            hint,
+        }],
+        (RetryGuidance::Disabled, _) | (RetryGuidance::Enabled, None) => Vec::new(),
+    }
+}
+
+fn salvage_failure_hints(
+    salvage: &SalvageResult,
+    retry_guidance: RetryGuidance,
+) -> Vec<ScopedHint> {
+    match retry_guidance {
+        RetryGuidance::Enabled => salvage
+            .failure_reasons
+            .iter()
+            .map(|f| ScopedHint {
+                cue_index: Some(f.cue_index),
+                hint: f.hint.clone(),
+            })
+            .collect(),
+        RetryGuidance::Disabled => Vec::new(),
+    }
+}
+
+fn update_hints_for_retry(
+    existing: &[ScopedHint],
+    extra: &[ScopedHint],
+    span: &Range<usize>,
+    cues: &[TranslatableCue],
+    retry_guidance: RetryGuidance,
+) -> Vec<ScopedHint> {
+    match retry_guidance {
+        RetryGuidance::Enabled => merge_and_filter_hints(existing, extra, span, cues),
+        RetryGuidance::Disabled => Vec::new(),
+    }
+}
+
+fn merge_and_filter_hints(
+    existing: &[ScopedHint],
+    extra: &[ScopedHint],
+    span: &Range<usize>,
+    cues: &[TranslatableCue],
+) -> Vec<ScopedHint> {
+    let clamped_start = span.start.min(cues.len());
+    let clamped_end = span.end.min(cues.len());
+    let span_cues = if clamped_start < clamped_end {
+        &cues[clamped_start..clamped_end]
+    } else {
+        &[]
+    };
+    let mut merged = Vec::with_capacity(extra.len() + existing.len());
+    for scoped in extra.iter().chain(existing.iter()) {
+        let in_scope = match scoped.cue_index {
+            None => true,
+            Some(idx) => span_cues.iter().any(|cue| cue.cue_index == idx),
+        };
+        if in_scope && !merged.contains(scoped) {
+            merged.push(scoped.clone());
+        }
+    }
+    merged
 }
 
 fn summarize_failure(salvage: &SalvageResult) -> String {
@@ -1973,5 +2174,367 @@ World
             err,
             PipelineError::Media(MediaError::NoSubtitleStream(_))
         ));
+    }
+
+    #[test]
+    fn classify_llm_error_hint_covers_all_variants() {
+        assert_eq!(
+            classify_llm_error_hint(&LlmError::LineFormatError("x".into())),
+            Some(GuidanceHint::LineFormat)
+        );
+        assert_eq!(
+            classify_llm_error_hint(&LlmError::EmptyOrUnclosedThinking("x".into())),
+            Some(GuidanceHint::EmptyOrUnclosedThinking)
+        );
+        assert_eq!(
+            classify_llm_error_hint(&LlmError::TruncatedThinking),
+            Some(GuidanceHint::TruncatedThinking)
+        );
+        assert_eq!(
+            classify_llm_error_hint(&LlmError::TruncatedOutput),
+            Some(GuidanceHint::TruncatedOutput)
+        );
+        assert_eq!(
+            classify_llm_error_hint(&LlmError::ResponseSizeExceeded { max_bytes: 10 }),
+            Some(GuidanceHint::SizeExceeded)
+        );
+        assert_eq!(
+            classify_llm_error_hint(&LlmError::LineSizeExceeded { max_bytes: 10 }),
+            Some(GuidanceHint::SizeExceeded)
+        );
+        assert_eq!(
+            classify_llm_error_hint(&LlmError::IdShiftOrDuplicate("x".into())),
+            Some(GuidanceHint::StrictIdAlignment)
+        );
+
+        for no_hint_err in [
+            LlmError::Cancelled,
+            LlmError::IdleTimeout(Duration::from_secs(1)),
+            LlmError::IncompleteStream,
+            LlmError::Network("reset".into()),
+            LlmError::HttpUnauthorized {
+                status: 401,
+                body: String::new(),
+            },
+            LlmError::HttpNotFound {
+                status: 404,
+                body: String::new(),
+            },
+            LlmError::HttpRejected {
+                status: 400,
+                body: String::new(),
+            },
+            LlmError::HttpRateLimited {
+                status: 429,
+                body: String::new(),
+            },
+            LlmError::HttpServer {
+                status: 503,
+                body: String::new(),
+            },
+            LlmError::ParseError("bad sse".into()),
+        ] {
+            assert_eq!(classify_llm_error_hint(&no_hint_err), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_retries_and_capability_fallback_preserve_existing_hints() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("in.srt"),
+            "1\n00:00:01,000 --> 00:00:02,000\nHi\n",
+        )
+        .expect("write");
+        let mut req = base_translate_req(
+            dir.path(),
+            "in.srt",
+            OutputTargets::Replace(dir.path().join("out.srt")),
+        );
+        req.thinking_mode = ThinkingMode::High;
+
+        let client = FakeLlmClient::with_responses([
+            // 1. Capability fallback 400 -> retries without adding guidance or consuming retries.
+            Err(LlmError::HttpRejected {
+                status: 400,
+                body: "unsupported thinking".into(),
+            }),
+            // 2. LineFormatError -> adds GuidanceHint::LineFormat (retries_left: 2 -> 1).
+            Ok(ok_completion("unprefixed prose")),
+            // 3. Transient IdleTimeout -> retries preserving LineFormat, adds no new hint (1 -> 0).
+            Err(LlmError::IdleTimeout(Duration::from_secs(1))),
+            // 4. Succeeds.
+            Ok(ok_completion("[1] Hola")),
+        ]);
+
+        let mut runner = Runner::new(client, NoopProgressObserver);
+        runner
+            .translate(&req, CancellationToken::new())
+            .await
+            .expect("recovers");
+
+        let reqs = runner.client().recorded_requests();
+        assert_eq!(reqs.len(), 4);
+        assert!(!user_message(&reqs[0]).contains("### GUIDANCE"));
+        assert!(!user_message(&reqs[1]).contains("### GUIDANCE"));
+
+        let guidance_2 = user_message(&reqs[2])
+            .split("### GUIDANCE\n")
+            .nth(1)
+            .expect("guidance on attempt 3");
+        assert!(guidance_2.contains("Output ONLY lines formatted"));
+        assert_eq!(
+            user_message(&reqs[3]).split("### GUIDANCE\n").nth(1),
+            Some(guidance_2)
+        );
+
+        // Wire ParseError also preserves existing hints without adding a new one.
+        let mut req_parse = req;
+        req_parse.no_resume = true;
+        req_parse.thinking_mode = ThinkingMode::Default;
+        let parse_client = FakeLlmClient::with_responses([
+            Ok(ok_completion("unprefixed prose")),
+            Err(LlmError::ParseError("malformed SSE".into())),
+            Ok(ok_completion("[1] Hola")),
+        ]);
+        let mut parse_runner = Runner::new(parse_client, NoopProgressObserver);
+        parse_runner
+            .translate(&req_parse, CancellationToken::new())
+            .await
+            .expect("recovers after ParseError");
+        let parse_reqs = parse_runner.client().recorded_requests();
+        assert_eq!(parse_reqs.len(), 3);
+        assert_eq!(
+            parse_reqs[2].messages[1]
+                .content
+                .split("### GUIDANCE\n")
+                .nth(1),
+            Some(guidance_2)
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_salvage_scopes_hints_to_remaining_subspans_and_drops_salvaged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let srt = "\
+1
+00:00:01,000 --> 00:00:02,000
+<i>One</i>
+
+2
+00:00:02,100 --> 00:00:03,000
+<i>Two</i>
+
+3
+00:00:03,100 --> 00:00:04,000
+Three
+
+4
+00:00:04,100 --> 00:00:05,000
+<i>Four</i>
+";
+        std::fs::write(dir.path().join("in.srt"), srt).expect("write");
+        let req = base_translate_req(
+            dir.path(),
+            "in.srt",
+            OutputTargets::Replace(dir.path().join("out.srt")),
+        );
+
+        let client = FakeLlmClient::with_responses([
+            // Salvage [2] and [3]; [1] drops placeholders, [4] is missing.
+            Ok(ok_completion("[1] Uno\n[2] <t0>Dos<t1>\n[3] Tres")),
+            // Subspan [0..1] ([1]) succeeds.
+            Ok(ok_completion("[1] <t0>Uno<t1>")),
+            // Subspan [3..4] ([4]) succeeds.
+            Ok(ok_completion("[4] <t0>Cuatro<t1>")),
+        ]);
+
+        let mut runner = Runner::new(client, NoopProgressObserver);
+        runner
+            .translate(&req, CancellationToken::new())
+            .await
+            .expect("salvage succeeds");
+
+        let reqs = runner.client().recorded_requests();
+        assert_eq!(reqs.len(), 3);
+        assert!(!user_message(&reqs[0]).contains("### GUIDANCE"));
+
+        let g1 = user_message(&reqs[1])
+            .split("### GUIDANCE\n")
+            .nth(1)
+            .expect("guidance for cue 1");
+        assert!(g1.contains("For cue [1], keep each placeholder token (<t0>, <t1>)"));
+        assert!(!g1.contains("omitted"));
+        assert!(!g1.contains("[4]"));
+
+        let g2 = user_message(&reqs[2])
+            .split("### GUIDANCE\n")
+            .nth(1)
+            .expect("guidance for cue 4");
+        assert!(g2.contains("One or more requested cues were omitted"));
+        assert!(g2.contains("[4]"));
+        assert!(!g2.contains("For cue [1]"));
+    }
+
+    #[tokio::test]
+    async fn bisection_retains_independent_per_cue_hints_and_batch_wide_hints() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ass = "\
+[Script Info]
+ScriptType: v4.00+
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,A
+Dialogue: 0,0:00:02.10,0:00:03.00,Default,,0,0,0,,B
+Dialogue: 0,0:00:03.10,0:00:04.00,Default,,0,0,0,,C
+Dialogue: 0,0:00:04.10,0:00:05.00,Default,,0,0,0,,D
+";
+        std::fs::write(dir.path().join("in.ass"), ass).expect("write");
+        let req = base_translate_req(
+            dir.path(),
+            "in.ass",
+            OutputTargets::Replace(dir.path().join("out.ass")),
+        );
+
+        let client = FakeLlmClient::with_responses([
+            // Attempt 1: all 4 fail; cue 1 (idx 1) and cue 3 (idx 3) both fail NoAssBraces.
+            Ok(ok_completion(
+                "[1]   \n[2] {\\b1}B\n[3] C <t0>\n[4] {\\i1}D",
+            )),
+            // Attempt 2: LineFormatError adds batch-wide None hint.
+            Ok(ok_completion("not prefixed")),
+            // Attempt 3: all 4 fail again -> exhausts MAX_RETRIES and bisects into [0..2], [2..4].
+            Ok(ok_completion(
+                "[1]   \n[2] {\\b1}B\n[3] C <t0>\n[4] {\\i1}D",
+            )),
+            // Bisected left [0..2] succeeds.
+            Ok(ok_completion("[1] A_es\n[2] B_es")),
+            // Bisected right [2..4] succeeds.
+            Ok(ok_completion("[3] C_es\n[4] D_es")),
+        ]);
+
+        let mut runner = Runner::new(client, NoopProgressObserver);
+        runner
+            .translate(&req, CancellationToken::new())
+            .await
+            .expect("bisection succeeds");
+
+        let reqs = runner.client().recorded_requests();
+        assert_eq!(reqs.len(), 5);
+
+        let left_guidance = user_message(&reqs[3])
+            .split("### GUIDANCE\n")
+            .nth(1)
+            .expect("left half guidance");
+        assert!(left_guidance.contains("ASS override braces"));
+        assert!(left_guidance.contains("non-empty visible dialogue"));
+        assert!(left_guidance.contains("Output ONLY lines formatted"));
+        assert!(!left_guidance.contains("Do not invent new <tN>"));
+
+        let right_guidance = user_message(&reqs[4])
+            .split("### GUIDANCE\n")
+            .nth(1)
+            .expect("right half guidance");
+        assert!(right_guidance.contains("ASS override braces"));
+        assert!(right_guidance.contains("Do not invent new <tN>"));
+        assert!(right_guidance.contains("Output ONLY lines formatted"));
+        assert!(!right_guidance.contains("non-empty visible dialogue"));
+    }
+
+    #[tokio::test]
+    async fn recency_newer_batch_wide_error_surfaces_ahead_of_older_per_cue_hints() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let srt = (1..=5)
+            .map(|i| format!("{i}\n00:00:0{i},000 --> 00:00:0{i},900\n<i>Line {i}</i>\n"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.path().join("in.srt"), srt).expect("write");
+        let req = base_translate_req(
+            dir.path(),
+            "in.srt",
+            OutputTargets::Replace(dir.path().join("out.srt")),
+        );
+
+        let client = FakeLlmClient::with_responses([
+            // Attempt 1: 5 distinct per-cue PreservePlaceholders hints (> MAX_GUIDANCE_HINTS = 4).
+            Ok(ok_completion("[1] A\n[2] B\n[3] C\n[4] D\n[5] E")),
+            // Attempt 2: newer batch-wide LineFormatError.
+            Ok(ok_completion("chatter without id")),
+            // Attempt 3: succeeds.
+            Ok(ok_completion(
+                "[1] <t0>1<t1>\n[2] <t0>2<t1>\n[3] <t0>3<t1>\n[4] <t0>4<t1>\n[5] <t0>5<t1>",
+            )),
+        ]);
+
+        let mut runner = Runner::new(client, NoopProgressObserver);
+        runner
+            .translate(&req, CancellationToken::new())
+            .await
+            .expect("recovers");
+
+        let reqs = runner.client().recorded_requests();
+        assert_eq!(reqs.len(), 3);
+        let bullets: Vec<&str> = user_message(&reqs[2])
+            .split("### GUIDANCE\n")
+            .nth(1)
+            .expect("guidance")
+            .lines()
+            .collect();
+        assert_eq!(bullets.len(), 4);
+        assert!(bullets[0].contains("Output ONLY lines formatted"));
+    }
+
+    #[tokio::test]
+    async fn retry_guidance_disabled_suppresses_guidance_across_retry_salvage_and_bisect() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let srt = "\
+1
+00:00:01,000 --> 00:00:02,000
+<i>One</i>
+
+2
+00:00:02,100 --> 00:00:03,000
+Two
+
+3
+00:00:03,100 --> 00:00:04,000
+Three
+";
+        std::fs::write(dir.path().join("in.srt"), srt).expect("write");
+        let mut req = base_translate_req(
+            dir.path(),
+            "in.srt",
+            OutputTargets::Replace(dir.path().join("out.srt")),
+        );
+        req.retry_guidance = RetryGuidance::Disabled;
+
+        let client = FakeLlmClient::with_responses([
+            // Attempt 1: TruncatedOutput -> bisects [0..3] into [0..1] and [1..3].
+            Ok(CompletionResponse {
+                content: "[1] <t0>Uno<t1>".to_owned(),
+                reasoning: String::new(),
+                finish_reason: Some(FinishReason::Length),
+                saw_done: false,
+            }),
+            // [0..1] fails LineFormatError -> retry -> succeeds.
+            Ok(ok_completion("no id prefix")),
+            Ok(ok_completion("[1] <t0>Uno<t1>")),
+            // [1..3] salvages [2] while [3] is missing -> retries [3] -> succeeds.
+            Ok(ok_completion("[2] Dos")),
+            Ok(ok_completion("[3] Tres")),
+        ]);
+
+        let mut runner = Runner::new(client, NoopProgressObserver);
+        runner
+            .translate(&req, CancellationToken::new())
+            .await
+            .expect("succeeds without guidance");
+
+        let reqs = runner.client().recorded_requests();
+        assert_eq!(reqs.len(), 5);
+        for recorded in &reqs {
+            assert!(!user_message(recorded).contains("### GUIDANCE"));
+        }
     }
 }

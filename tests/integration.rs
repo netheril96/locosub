@@ -8,17 +8,20 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct MockServerConfig {
     models: Vec<String>,
     /// If `Some(n)`, any `POST /v1/chat/completions` call with 1-based call index >= `n`
     /// writes a partial SSE chunk and immediately closes the TCP stream.
     drop_from_chat_call: Option<usize>,
+    /// Optional scripted completion payloads keyed by 0-based chat call index.
+    scripted_chat_payloads: Vec<Option<String>>,
 }
 
 #[derive(Debug, Default)]
 struct MockServerState {
     chat_calls: Vec<Vec<usize>>,
+    user_prompts: Vec<String>,
     models_calls: usize,
 }
 
@@ -68,6 +71,10 @@ impl MockOpenAiServer {
 
     fn chat_calls(&self) -> Vec<Vec<usize>> {
         self.state.lock().expect("lock state").chat_calls.clone()
+    }
+
+    fn user_prompts(&self) -> Vec<String> {
+        self.state.lock().expect("lock state").user_prompts.clone()
     }
 
     fn models_calls(&self) -> usize {
@@ -185,6 +192,7 @@ async fn handle_connection(
         let call_num = {
             let mut st = state.lock().expect("lock");
             st.chat_calls.push(ids);
+            st.user_prompts.push(user_prompt.to_owned());
             st.chat_calls.len()
         };
 
@@ -210,11 +218,16 @@ async fn handle_connection(
             req_json.get("response_format").is_none(),
             "response_format must not be sent"
         );
-        let payload = cues
-            .iter()
-            .map(|(id, body)| format!("[{id}] TR[{id}] {body}"))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let payload = config
+            .scripted_chat_payloads
+            .get(call_num - 1)
+            .and_then(Clone::clone)
+            .unwrap_or_else(|| {
+                cues.iter()
+                    .map(|(id, body)| format!("[{id}] TR[{id}] {body}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
 
         // Stream in two chunks to exercise incremental SSE assembly across UTF-8 content.
         let split_at = payload
@@ -254,9 +267,15 @@ fn extract_translate_cues(user_prompt: &str) -> Vec<(usize, String)> {
     let after_header = user_prompt
         .split_once("### TRANSLATE\n")
         .map_or(user_prompt, |(_, rest)| rest);
-    let section = after_header
-        .split_once("\n\n### UPCOMING")
-        .map_or(after_header, |(body, _)| body);
+    let end_idx = [
+        after_header.find("\n\n### UPCOMING"),
+        after_header.find("\n\n### GUIDANCE"),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .unwrap_or(after_header.len());
+    let section = &after_header[..end_idx];
 
     section
         .lines()
@@ -330,7 +349,7 @@ async fn e2e_srt_translate_both_modes_in_spaced_directory() {
 
     let server = MockOpenAiServer::start(MockServerConfig {
         models: vec!["local-qwen".to_owned()],
-        drop_from_chat_call: None,
+        ..MockServerConfig::default()
     })
     .await;
 
@@ -395,7 +414,7 @@ async fn e2e_ass_translate_both_modes_in_spaced_directory() {
 
     let server = MockOpenAiServer::start(MockServerConfig {
         models: vec!["local-qwen".to_owned()],
-        drop_from_chat_call: None,
+        ..MockServerConfig::default()
     })
     .await;
 
@@ -534,6 +553,7 @@ Cue four
     let crashing_server = MockOpenAiServer::start(MockServerConfig {
         models: vec!["model-a".to_owned()],
         drop_from_chat_call: Some(2),
+        ..MockServerConfig::default()
     })
     .await;
 
@@ -545,7 +565,7 @@ Cue four
 
     let resume_server = MockOpenAiServer::start(MockServerConfig {
         models: vec!["model-a".to_owned()],
-        drop_from_chat_call: None,
+        ..MockServerConfig::default()
     })
     .await;
 
@@ -588,7 +608,7 @@ async fn e2e_export_zero_network_and_incomplete_checkpoint_failure() {
 
     let server = MockOpenAiServer::start(MockServerConfig {
         models: vec!["m1".to_owned()],
-        drop_from_chat_call: None,
+        ..MockServerConfig::default()
     })
     .await;
 
@@ -696,7 +716,7 @@ async fn e2e_models_listing_and_translate_auto_detect() {
     // 1. 0 models -> `models` exits 0 with "(no models loaded)" on stderr, clean stdout
     let empty_server = MockOpenAiServer::start(MockServerConfig {
         models: vec![],
-        drop_from_chat_call: None,
+        ..MockServerConfig::default()
     })
     .await;
     let out_zero = run_cli(
@@ -717,7 +737,7 @@ async fn e2e_models_listing_and_translate_auto_detect() {
     // 2. 2 models -> `models` lists both to stdout; `translate` without --model fails listing both
     let two_server = MockOpenAiServer::start(MockServerConfig {
         models: vec!["qwen-32b".to_owned(), "llama-8b".to_owned()],
-        drop_from_chat_call: None,
+        ..MockServerConfig::default()
     })
     .await;
     let out_two = run_cli(
@@ -758,7 +778,7 @@ async fn e2e_models_listing_and_translate_auto_detect() {
     // 3. 1 model -> `translate` without --model auto-detects and succeeds
     let one_server = MockOpenAiServer::start(MockServerConfig {
         models: vec!["sole-model".to_owned()],
-        drop_from_chat_call: None,
+        ..MockServerConfig::default()
     })
     .await;
     let tr_auto = run_cli(
@@ -936,7 +956,7 @@ Dialogue: 0,0:00:04.00,0:00:06.00,Default,Bob,0,0,0,,Second line
 
         let server = MockOpenAiServer::start(MockServerConfig {
             models: vec!["local-qwen".to_owned()],
-            drop_from_chat_call: None,
+            ..MockServerConfig::default()
         })
         .await;
 
@@ -989,7 +1009,7 @@ Dialogue: 0,0:00:04.00,0:00:06.00,Default,Bob,0,0,0,,Second line
 
         let server = MockOpenAiServer::start(MockServerConfig {
             models: vec!["local-qwen".to_owned()],
-            drop_from_chat_call: None,
+            ..MockServerConfig::default()
         })
         .await;
 
@@ -1044,6 +1064,7 @@ Dialogue: 0,0:00:04.10,0:00:05.00,Default,,0,0,0,,Cue four
         let crashing_server = MockOpenAiServer::start(MockServerConfig {
             models: vec!["model-a".to_owned()],
             drop_from_chat_call: Some(2),
+            ..MockServerConfig::default()
         })
         .await;
 
@@ -1072,7 +1093,7 @@ Dialogue: 0,0:00:04.10,0:00:05.00,Default,,0,0,0,,Cue four
 
         let resume_server = MockOpenAiServer::start(MockServerConfig {
             models: vec!["model-a".to_owned()],
-            drop_from_chat_call: None,
+            ..MockServerConfig::default()
         })
         .await;
 
@@ -1139,7 +1160,7 @@ Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,World
 
         let server = MockOpenAiServer::start(MockServerConfig {
             models: vec!["m1".to_owned()],
-            drop_from_chat_call: None,
+            ..MockServerConfig::default()
         })
         .await;
 
@@ -1191,4 +1212,138 @@ Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,World
         assert!(bi_ass.contains("TR[1] Hello\\NHello"));
         assert!(bi_ass.contains("TR[2] World\\NWorld"));
     }
+}
+
+#[test]
+fn extract_translate_cues_stops_before_upcoming_and_guidance() {
+    let basic = "### TRANSLATE\n[1] Hello\n[2] World";
+    assert_eq!(
+        extract_translate_cues(basic),
+        vec![(1, "Hello".to_owned()), (2, "World".to_owned())]
+    );
+
+    let with_upcoming = "### TRANSLATE\n[1] Hello\n\n### UPCOMING\n[2] Later";
+    assert_eq!(
+        extract_translate_cues(with_upcoming),
+        vec![(1, "Hello".to_owned())]
+    );
+
+    let with_guidance_only =
+        "### TRANSLATE\n[2] Second\n\n### GUIDANCE\n- For cue [2], keep (<t0>)";
+    assert_eq!(
+        extract_translate_cues(with_guidance_only),
+        vec![(2, "Second".to_owned())]
+    );
+
+    let with_both = "### TRANSLATE\n[1] (Alice) First\n\n### UPCOMING\n[2] Next\n\n### GUIDANCE\n- [99] ignored";
+    assert_eq!(
+        extract_translate_cues(with_both),
+        vec![(1, "First".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn e2e_retry_guidance_omitted_on_attempt_1_and_included_on_retry() {
+    let root = tempfile::TempDir::new().expect("temp dir");
+    let home = root.path().join("home");
+    let work = root.path().join("guidance_work");
+    fs::create_dir_all(&home).expect("mkdir home");
+    fs::create_dir_all(&work).expect("mkdir work");
+
+    let srt_path = work.join("ep.srt");
+    fs::write(
+        &srt_path,
+        "1\n00:00:01,000 --> 00:00:02,000\n<i>Hello</i>\n\n2\n00:00:03,000 --> 00:00:04,000\nWorld\n",
+    )
+    .expect("write srt");
+
+    let server = MockOpenAiServer::start(MockServerConfig {
+        models: vec!["local-qwen".to_owned()],
+        scripted_chat_payloads: vec![Some("[1] Hola sin tags\n[2] Mundo".to_owned())],
+        ..MockServerConfig::default()
+    })
+    .await;
+
+    let out = run_cli(
+        &home,
+        vec![
+            "translate".into(),
+            srt_path.display().to_string(),
+            "-t".into(),
+            "Spanish".into(),
+            "--base-url".into(),
+            server.base_url.clone(),
+        ],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "translate failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let prompts = server.user_prompts();
+    assert_eq!(prompts.len(), 2);
+    assert!(!prompts[0].contains("### GUIDANCE"));
+    assert!(prompts[1].contains("### GUIDANCE"));
+    assert!(prompts[1].contains("For cue [1], keep each placeholder token (<t0>, <t1>)"));
+
+    let rendered = fs::read_to_string(work.join("ep.spanish.srt")).expect("read output");
+    assert!(rendered.contains("TR[1] <i>Hello</i>"));
+    assert!(rendered.contains("Mundo"));
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_no_guidance_flag_suppresses_guidance_after_scripted_failure() {
+    let root = tempfile::TempDir::new().expect("temp dir");
+    let home = root.path().join("home");
+    let work = root.path().join("no_guidance_work");
+    fs::create_dir_all(&home).expect("mkdir home");
+    fs::create_dir_all(&work).expect("mkdir work");
+
+    let srt_path = work.join("ep.srt");
+    fs::write(
+        &srt_path,
+        "1\n00:00:01,000 --> 00:00:02,000\n<i>Hello</i>\n\n2\n00:00:03,000 --> 00:00:04,000\nWorld\n",
+    )
+    .expect("write srt");
+
+    let server = MockOpenAiServer::start(MockServerConfig {
+        models: vec!["local-qwen".to_owned()],
+        scripted_chat_payloads: vec![Some("[1] Hola sin tags\n[2] Mundo".to_owned())],
+        ..MockServerConfig::default()
+    })
+    .await;
+
+    let out = run_cli(
+        &home,
+        vec![
+            "translate".into(),
+            srt_path.display().to_string(),
+            "-t".into(),
+            "Spanish".into(),
+            "--base-url".into(),
+            server.base_url.clone(),
+            "--no-guidance".into(),
+        ],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "translate --no-guidance failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let prompts = server.user_prompts();
+    assert_eq!(prompts.len(), 2);
+    assert!(!prompts[0].contains("### GUIDANCE"));
+    assert!(!prompts[1].contains("### GUIDANCE"));
+
+    let rendered = fs::read_to_string(work.join("ep.spanish.srt")).expect("read output");
+    assert!(rendered.contains("TR[1] <i>Hello</i>"));
+    assert!(rendered.contains("Mundo"));
+
+    server.shutdown().await;
 }
